@@ -1,12 +1,12 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! ABI data structures, workspace planning, and transactional validation for
-//! batched Marian NMT inference (`RA8FW-674`).
+//! Data structures, workspace planning, and transactional validation for
+//! batched Marian NMT inference.
 
 const std = @import("std");
-const cont = @import("marian_container");
-const err_mod = @import("err");
+const cont = @import("marian_container.zig");
+const err_mod = @import("err.zig");
 
 pub const Error = err_mod.TranslateError;
 pub const TmntView = cont.TmntView;
@@ -19,8 +19,8 @@ pub const batch_flag_use_shortlist: u16 = 0x01;
 pub const batch_flag_beam_search: u16 = 0x02;
 pub const batch_flag_valid_mask: u16 = 0x03;
 
-/// Extern ABI configuration matching `fw_translate_marian_batch_cfg_t`.
-pub const MarianBatchCfg = extern struct {
+/// Batch decode configuration.
+pub const MarianBatchCfg = struct {
     max_src_len: u16 = 0,
     max_tgt_len: u16 = 0,
     flags: u16 = 0,
@@ -29,8 +29,8 @@ pub const MarianBatchCfg = extern struct {
     reserved: [4]u8 = .{ 0, 0, 0, 0 },
 };
 
-/// Extern ABI job descriptor matching `fw_translate_marian_batch_job_t`.
-pub const MarianBatchJob = extern struct {
+/// Batch decode job descriptor.
+pub const MarianBatchJob = struct {
     src_off: u32 = 0,
     src_len: u32 = 0,
     tgt_off: u32 = 0,
@@ -41,8 +41,8 @@ pub const MarianBatchJob = extern struct {
     reserved: [2]u8 = .{ 0, 0 },
 };
 
-/// Extern ABI summary matching `fw_translate_marian_batch_stats_t`.
-pub const MarianBatchStats = extern struct {
+/// Batch decode summary statistics.
+pub const MarianBatchStats = struct {
     total_weight_bytes_read: u64 = 0,
     completed_jobs: u32 = 0,
     decoder_steps: u32 = 0,

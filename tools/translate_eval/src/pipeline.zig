@@ -1,11 +1,17 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Host evaluation pipeline running float reference, quantized int8 (`libra8_translate`),
+//! Host evaluation pipeline running float reference, quantized int8 (`fw_translate`),
 //! and optional emulator prediction scoring across `ja`, `zh`, and `ko` corpus pages.
 
 const std = @import("std");
-const c = @import("ra8_translate_c.zig");
+const fw = @import("fw_translate");
+const det_mod = fw.detector_post;
+const ctc_mod = fw.ctc_decode;
+const tok_mod = fw.tokenizer;
+const marian_mod = fw.marian;
+const marian_cont = fw.marian_container;
+const lang_mod = fw.lang;
 const corpus = @import("corpus.zig");
 const fixtures = @import("fixtures.zig");
 const metrics = @import("metrics.zig");
@@ -69,9 +75,9 @@ pub const EvalReport = struct {
 };
 
 fn ocrModelForLang(lang: []const u8) u8 {
-    if (std.mem.eql(u8, lang, "ja")) return c.ocr_japanese;
-    if (std.mem.eql(u8, lang, "zh")) return c.ocr_chinese;
-    return c.ocr_korean;
+    if (std.mem.eql(u8, lang, "ja")) return @backingInt(lang_mod.OcrModel.japanese);
+    if (std.mem.eql(u8, lang, "zh")) return @backingInt(lang_mod.OcrModel.chinese);
+    return @backingInt(lang_mod.OcrModel.korean);
 }
 
 fn evalPageDet(
@@ -83,70 +89,54 @@ fn evalPageDet(
     defer maps.deinit(allocator);
 
     const max_comps: u16 = 32;
-    var work_bytes: usize = 0;
-    const w_rc = c.fw_translate_det_work_bytes(page.det_map_width, max_comps, &work_bytes);
-    if (w_rc != c.ra8_ok) return error.TranslateDetWorkFailed;
+    const work_bytes = det_mod.minWorkBytes(page.det_map_width, max_comps) catch return error.TranslateDetWorkFailed;
 
     const work_buf = try allocator.alloc(u8, work_bytes);
     defer allocator.free(work_buf);
     @memset(work_buf, 0);
 
     const reading_order: u8 = if (std.mem.eql(u8, page.layout, "manga_rtl"))
-        c.det_order_manga_rtl
+        @backingInt(det_mod.ReadingOrder.manga_rtl)
     else
-        c.det_order_webtoon_ttb;
+        @backingInt(det_mod.ReadingOrder.webtoon_ttb);
 
-    const cfg = c.DetCfg{
+    const cfg = det_mod.DetCfg{
         .map_width = page.det_map_width,
         .map_height = page.det_map_height,
         .page_width = page.page_width,
         .page_height = page.page_height,
         .min_comp_area = 2,
         .reading_order = reading_order,
-        .flags = c.det_flag_drop_furigana,
+        .flags = det_mod.flag_drop_furigana,
         .max_components = max_comps,
     };
 
-    var lines: [max_comps]c.DetLine = @splat(c.DetLine{});
-    var bubbles: [max_comps]c.DetBubble = @splat(c.DetBubble{});
-    var summary = c.DetSummary{};
+    var lines: [max_comps]det_mod.DetLine = @splat(std.mem.zeroes(det_mod.DetLine));
+    var bubbles: [max_comps]det_mod.DetBubble = @splat(std.mem.zeroes(det_mod.DetBubble));
 
-    const rc = switch (mode) {
-        .float_ref => c.fw_translate_det_post_f32(
-            maps.f32_map.ptr,
-            maps.f32_map.len,
+    const summary = switch (mode) {
+        .float_ref => det_mod.postProcessF32(
+            maps.f32_map,
             null,
-            0,
-            &cfg,
-            work_buf.ptr,
-            work_buf.len,
+            cfg,
+            work_buf,
             &lines,
-            max_comps,
             &bubbles,
-            max_comps,
-            &summary,
-        ),
-        .host_i8 => c.fw_translate_det_post_i8(
-            maps.i8_map.ptr,
-            maps.i8_map.len,
+        ) catch return error.TranslateDetFailed,
+        .host_i8 => det_mod.postProcessI8(
+            maps.i8_map,
             maps.text_scale,
             maps.text_zp,
             null,
-            0,
             1.0,
             0,
-            &cfg,
-            work_buf.ptr,
-            work_buf.len,
+            cfg,
+            work_buf,
             &lines,
-            max_comps,
             &bubbles,
-            max_comps,
-            &summary,
-        ),
+        ) catch return error.TranslateDetFailed,
         .emulator => unreachable,
     };
-    if (rc != c.ra8_ok) return error.TranslateDetFailed;
 
     var pred_boxes: std.ArrayList(metrics.Box) = .empty;
     defer pred_boxes.deinit(allocator);
@@ -169,90 +159,57 @@ fn evalBubbleOcrAndNmt(
     mode: Mode,
     summary: *LangSummary,
 ) !void {
-    // 1. OCR stage via `fw_translate_ctc_*`.
+    // 1. OCR stage via `ctc_decode`.
     var ocr_case = try fixtures.buildOcrCase(allocator, lang, bubble);
     defer ocr_case.deinit(allocator);
 
-    var hdr = c.CtcCharsetHeader{};
-    if (c.fw_translate_ctc_charset_open(ocr_case.tchr_buf.ptr, ocr_case.tchr_buf.len, &hdr) != c.ra8_ok) {
-        return error.TranslateCtcOpenFailed;
-    }
+    const charset = ctc_mod.CharsetView.open(ocr_case.tchr_buf) catch return error.TranslateCtcOpenFailed;
+    const hdr = charset.header;
     const expected_ocr = ocrModelForLang(lang);
-    if (hdr.version != c.ctc_version or hdr.class_count != ocr_case.class_count or hdr.ocr_model != expected_ocr) {
+    if (hdr.version != ctc_mod.version or hdr.class_count != ocr_case.class_count or hdr.ocr_model != expected_ocr) {
         return error.TranslateCtcOpenFailed;
     }
 
-    const ctc_cfg = c.CtcDecodeCfg{
+    const ctc_cfg = ctc_mod.DecodeCfg{
         .time_steps = ocr_case.time_steps,
         .expected_ocr_model = expected_ocr,
     };
     var ocr_utf8: [512]u8 = undefined;
-    var ocr_res = c.CtcResult{};
 
-    const ctc_rc = switch (mode) {
-        .float_ref => c.fw_translate_ctc_decode_f32(
-            ocr_case.tchr_buf.ptr,
-            ocr_case.tchr_buf.len,
-            ocr_case.logits_f32.ptr,
-            ocr_case.logits_f32.len,
-            &ctc_cfg,
-            &ocr_utf8,
-            ocr_utf8.len,
-            &ocr_res,
-        ),
-        .host_i8 => c.fw_translate_ctc_decode_i8(
-            ocr_case.tchr_buf.ptr,
-            ocr_case.tchr_buf.len,
-            ocr_case.logits_i8.ptr,
-            ocr_case.logits_i8.len,
+    const ocr_res = switch (mode) {
+        .float_ref => ctc_mod.decodeF32(charset, ocr_case.logits_f32, ctc_cfg, &ocr_utf8) catch {
+            return error.TranslateCtcDecodeFailed;
+        },
+        .host_i8 => ctc_mod.decodeI8(
+            charset,
+            ocr_case.logits_i8,
             ocr_case.quant_scale,
             ocr_case.zero_point,
-            &ctc_cfg,
+            ctc_cfg,
             &ocr_utf8,
-            ocr_utf8.len,
-            &ocr_res,
-        ),
+        ) catch return error.TranslateCtcDecodeFailed,
         .emulator => unreachable,
     };
-    if (ctc_rc != c.ra8_ok) return error.TranslateCtcDecodeFailed;
 
     const ocr_hyp = ocr_utf8[0..ocr_res.text_bytes];
     const edits = try metrics.codepointEdits(allocator, ocr_hyp, bubble.source_text);
     summary.ocr_edits += edits.edits;
     summary.ocr_ref_cps += edits.ref_len;
 
-    // 2. NMT stage via `fw_translate_tok_*` + `fw_translate_marian_*`.
+    // 2. NMT stage via `tokenizer` + `marian`.
     var nmt_case = try fixtures.buildNmtCase(allocator, lang, bubble);
     defer nmt_case.deinit(allocator);
 
-    var tok_hdr = c.VocabHeader{};
-    if (c.fw_translate_tok_open(nmt_case.tvoc_buf.ptr, nmt_case.tvoc_buf.len, &tok_hdr) != c.ra8_ok) {
-        return error.TranslateTokOpenFailed;
-    }
+    const tok_view = tok_mod.TvocView.open(nmt_case.tvoc_buf) catch return error.TranslateTokOpenFailed;
 
     // Verify source text tokenization round-trip through the real Unigram encoder.
-    var tok_work_bytes: usize = 0;
-    if (c.fw_translate_tok_work_bytes(ocr_hyp.len, c.tok_unigram, &tok_work_bytes) != c.ra8_ok) {
-        return error.TranslateTokWorkFailed;
-    }
+    const tok_work_bytes = tok_mod.minWorkBufBytes(ocr_hyp.len, .unigram) catch return error.TranslateTokWorkFailed;
     const tok_work = try allocator.alloc(u8, @max(tok_work_bytes, 64));
     defer allocator.free(tok_work);
     var enc_ids: [32]u32 = undefined;
-    var enc_count: usize = 0;
-    if (c.fw_translate_tok_encode(
-        nmt_case.tvoc_buf.ptr,
-        nmt_case.tvoc_buf.len,
-        ocr_hyp.ptr,
-        ocr_hyp.len,
-        c.tok_enc_add_eos,
-        tok_work.ptr,
-        tok_work.len,
-        &enc_ids,
-        enc_ids.len,
-        &enc_count,
-    ) != c.ra8_ok) {
+    const enc_count = tok_view.encode(ocr_hyp, tok_mod.enc_add_eos, tok_work, &enc_ids) catch {
         return error.TranslateTokEncodeFailed;
-    }
+    };
     const model_src_ids = if (enc_count > 0) enc_ids[0..enc_count] else nmt_case.src_ids;
 
     var out_english_buf: [512]u8 = undefined;
@@ -260,72 +217,36 @@ fn evalBubbleOcrAndNmt(
 
     switch (mode) {
         .float_ref => {
-            if (c.fw_translate_tok_decode(
-                nmt_case.tvoc_buf.ptr,
-                nmt_case.tvoc_buf.len,
-                nmt_case.float_pred_ids.ptr,
-                nmt_case.float_pred_ids.len,
-                &out_english_buf,
-                out_english_buf.len,
-                &out_english_len,
-            ) != c.ra8_ok) {
+            out_english_len = tok_view.decode(nmt_case.float_pred_ids, &out_english_buf) catch {
                 return error.TranslateTokDecodeFailed;
-            }
+            };
         },
         .host_i8 => {
-            var m_hdr = c.MarianHeader{};
-            if (c.fw_translate_marian_open(
-                nmt_case.tmnt_buf.ptr,
-                nmt_case.tmnt_buf.len,
-                c.marian_open_verify_payload,
-                &m_hdr,
-            ) != c.ra8_ok) {
-                return error.TranslateMarianOpenFailed;
-            }
-            var m_work_bytes: usize = 0;
+            const m_view = marian_mod.TmntView.open(
+                nmt_case.tmnt_buf,
+                marian_cont.open_verify_payload,
+            ) catch return error.TranslateMarianOpenFailed;
             const max_src: u16 = @intCast(@min(model_src_ids.len, fixtures.tmnt_max_seq));
             const max_tgt: u16 = @intCast(fixtures.tmnt_max_seq);
-            if (c.fw_translate_marian_work_bytes(
-                nmt_case.tmnt_buf.ptr,
-                nmt_case.tmnt_buf.len,
-                max_src,
-                max_tgt,
-                &m_work_bytes,
-            ) != c.ra8_ok) {
+            const m_work_bytes = marian_mod.minWorkBytes(m_view, max_src, max_tgt) catch {
                 return error.TranslateMarianWorkFailed;
-            }
+            };
             const m_work = try allocator.alloc(u8, m_work_bytes);
             defer allocator.free(m_work);
 
             var out_ids: [fixtures.tmnt_max_seq]u32 = undefined;
-            var stats = c.MarianStats{};
-            if (c.fw_translate_marian_greedy_decode(
-                nmt_case.tmnt_buf.ptr,
-                nmt_case.tmnt_buf.len,
-                model_src_ids.ptr,
-                max_src,
+            const stats = marian_mod.greedyDecode(
+                m_view,
+                model_src_ids[0..max_src],
                 max_tgt,
-                m_work.ptr,
-                m_work.len,
+                m_work,
                 &out_ids,
-                out_ids.len,
-                &stats,
-            ) != c.ra8_ok) {
-                return error.TranslateMarianDecodeFailed;
-            }
+            ) catch return error.TranslateMarianDecodeFailed;
             summary.weight_bytes_read += stats.weight_bytes_read;
 
-            if (c.fw_translate_tok_decode(
-                nmt_case.tvoc_buf.ptr,
-                nmt_case.tvoc_buf.len,
-                &out_ids,
-                stats.generated_tokens,
-                &out_english_buf,
-                out_english_buf.len,
-                &out_english_len,
-            ) != c.ra8_ok) {
+            out_english_len = tok_view.decode(out_ids[0..stats.generated_tokens], &out_english_buf) catch {
                 return error.TranslateTokDecodeFailed;
-            }
+            };
         },
         .emulator => unreachable,
     }

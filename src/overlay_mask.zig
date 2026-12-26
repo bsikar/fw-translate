@@ -6,10 +6,10 @@
 //! `fill_rect` primitives with zero heap allocation or floating-point math.
 
 const std = @import("std");
-const sidecar = @import("sidecar");
+const sidecar = @import("sidecar.zig");
 
-/// Rectangle callback matching `fw_widget_paint_t.fill_rect`.
-pub const FillFn = *const fn (?*anyopaque, i32, i32, i32, i32, u32) callconv(.c) void;
+/// Rectangle fill callback matching `overlay.Paint.fill_rect`.
+pub const FillFn = *const fn (?*anyopaque, i32, i32, i32, i32, u32) void;
 
 const MaskBox = struct {
     x: i32,

@@ -1,9 +1,9 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Target benchmark telemetry parsers and reporters for `ra8_emulator`
-//! (`--part ra8p1 --report json`), on-target `EMU_BENCH` DWT cycle telemetry,
-//! ELF32 section footprints, and Arm Vela `.npub` manifest budgets (RA8FW-1648).
+//! Target benchmark telemetry parsers and reporters for emulator
+//! `--report json`, on-target `EMU_BENCH` DWT cycle telemetry,
+//! ELF32 section footprints, and Arm Vela `.npub` manifest budgets.
 
 const std = @import("std");
 
@@ -21,7 +21,7 @@ pub const TargetBenchTrace = struct {
     weight_bytes: u64 = 0,
 };
 
-pub const Ra8ReportSummary = struct {
+pub const EmuReportSummary = struct {
     part_name_buf: [32]u8 = @splat(0),
     part_name_len: usize = 0,
     elapsed_instructions: u64 = 0,
@@ -38,7 +38,7 @@ pub const Ra8ReportSummary = struct {
     ospi_bytes_read: u64 = 0,
     npu_vela_jobs: u64 = 0,
 
-    pub fn partName(self: *const Ra8ReportSummary) []const u8 {
+    pub fn partName(self: *const EmuReportSummary) []const u8 {
         return self.part_name_buf[0..self.part_name_len];
     }
 };
@@ -62,13 +62,13 @@ pub const VelaManifestSummary = struct {
 };
 
 pub const BenchSummary = struct {
-    ra8_report: ?Ra8ReportSummary = null,
+    emu_report: ?EmuReportSummary = null,
     target_trace: ?TargetBenchTrace = null,
     elf_memory: ?ElfMemoryBudget = null,
     vela_manifest: ?VelaManifestSummary = null,
 
     pub fn hasAny(self: BenchSummary) bool {
-        return self.ra8_report != null or
+        return self.emu_report != null or
             self.target_trace != null or
             self.elf_memory != null or
             self.vela_manifest != null;
@@ -117,12 +117,12 @@ pub fn extractBenchFromLog(allocator: std.mem.Allocator, log_bytes: []const u8) 
     return parsed.value;
 }
 
-/// Extract the `{"schema":"ra8-report/1",...}` JSON line from `ra8_emulator --report json` output.
-pub fn parseRa8ReportFromLog(allocator: std.mem.Allocator, log_bytes: []const u8) !?Ra8ReportSummary {
+/// Extract the `{"schema":"emu-report/1",...}` JSON line from emulator `--report json` output.
+pub fn parseEmuReportFromLog(allocator: std.mem.Allocator, log_bytes: []const u8) !?EmuReportSummary {
     var lines = std.mem.splitScalar(u8, log_bytes, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (!std.mem.startsWith(u8, line, "{\"schema\":\"ra8-report/1\"")) continue;
+        if (!std.mem.startsWith(u8, line, "{\"schema\":\"emu-report/1\"")) continue;
 
         const ReportJson = struct {
             run: struct {
@@ -163,7 +163,7 @@ pub fn parseRa8ReportFromLog(allocator: std.mem.Allocator, log_bytes: []const u8
         });
         defer parsed.deinit();
 
-        var summary = Ra8ReportSummary{
+        var summary = EmuReportSummary{
             .elapsed_instructions = parsed.value.run.elapsed_instructions,
             .elapsed_cycles = parsed.value.run.elapsed_cycles,
             .bus_faults_raised = parsed.value.run.bus_faults.raised,
@@ -315,7 +315,7 @@ pub fn writeMarkdown(summary: BenchSummary, out: *std.Io.Writer) !void {
     else
         1_000_000_000;
 
-    if (summary.ra8_report) |rr| {
+    if (summary.emu_report) |rr| {
         const total_ms = cyclesToMs(rr.elapsed_cycles, hz);
         try out.print(
             "- Part: `{s}` (CPUCLK0={d} MHz, MRAM={d} KiB, SRAM={d} KiB, bus_faults={d})\n",
@@ -346,8 +346,8 @@ pub fn writeMarkdown(summary: BenchSummary, out: *std.Io.Writer) !void {
         );
     }
     if (summary.elf_memory) |em| {
-        const mram_cap: u64 = if (summary.ra8_report) |rr| rr.mram_bytes else 1_048_576;
-        const sram_cap: u64 = if (summary.ra8_report) |rr| rr.sram_bytes else 1_703_936;
+        const mram_cap: u64 = if (summary.emu_report) |rr| rr.mram_bytes else 1_048_576;
+        const sram_cap: u64 = if (summary.emu_report) |rr| rr.sram_bytes else 1_703_936;
         const mram_pct = if (mram_cap > 0) (@as(f64, @floatFromInt(em.mram_bytes)) * 100.0) / @as(f64, @floatFromInt(mram_cap)) else 0.0;
         const sram_pct = if (sram_cap > 0) (@as(f64, @floatFromInt(em.sram_static_bytes)) * 100.0) / @as(f64, @floatFromInt(sram_cap)) else 0.0;
         try out.print(
@@ -368,10 +368,10 @@ pub fn writeJsonField(summary: BenchSummary, out: *std.Io.Writer) !void {
     if (!summary.hasAny()) return;
     try out.writeAll(",\"benchmark\":{");
     var first = true;
-    if (summary.ra8_report) |rr| {
+    if (summary.emu_report) |rr| {
         first = false;
         try out.print(
-            "\"ra8_report\":{{\"part\":\"{s}\",\"elapsed_instructions\":{d},\"elapsed_cycles\":{d}," ++
+            "\"emu_report\":{{\"part\":\"{s}\",\"elapsed_instructions\":{d},\"elapsed_cycles\":{d}," ++
                 "\"bus_faults_raised\":{d},\"mram_bytes\":{d},\"sram_bytes\":{d}," ++
                 "\"sdram_high_water_bytes\":{d},\"sdram_bytes_read\":{d},\"sdram_bytes_written\":{d}," ++
                 "\"sdram_cpu_stall_cycles\":{d},\"ospi_bytes_read\":{d},\"npu_vela_jobs\":{d}}}",

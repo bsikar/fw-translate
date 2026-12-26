@@ -64,7 +64,7 @@ pub fn parseArgs(argv: []const []const u8) Action {
             opts.emu_elf_path = argv[i];
         } else if (std.mem.eql(u8, arg, "--emu-part")) {
             i += 1;
-            if (i >= argv.len) return .{ .usage_error = "--emu-part requires a part name (e.g. ra8p1)" };
+            if (i >= argv.len) return .{ .usage_error = "--emu-part requires a part name" };
             opts.emu_part = argv[i];
         } else if (std.mem.eql(u8, arg, "--manifests")) {
             i += 1;
@@ -113,7 +113,7 @@ fn writeTable(
     );
     try out.print("Corpus: {d} pages across {d} languages\n", .{ corpus_info.pages.len, corpus_info.languages.len });
     if (!report.has_emulator) {
-        try out.writeAll("Emulator: n/a (pass --emu-results <json> or --emu-bin/--emu-elf --emu-part ra8p1)\n");
+        try out.writeAll("Emulator: n/a (pass --emu-results <json> or --emu-bin/--emu-elf)\n");
     }
     try out.writeAll("\n");
     try out.writeAll(
@@ -291,8 +291,8 @@ fn runEmulatorTarget(
     defer allocator.free(run_res.stderr);
 
     out_bench.target_trace = bench.extractBenchFromLog(allocator, run_res.stdout) catch null;
-    out_bench.ra8_report = (bench.parseRa8ReportFromLog(allocator, run_res.stdout) catch null) orelse
-        (bench.parseRa8ReportFromLog(allocator, run_res.stderr) catch null);
+    out_bench.emu_report = (bench.parseEmuReportFromLog(allocator, run_res.stdout) catch null) orelse
+        (bench.parseEmuReportFromLog(allocator, run_res.stderr) catch null);
 
     const trace_json = tpak.extractTraceFromLog(allocator, run_res.stdout) catch |e| {
         try err.print("{s}: invalid emulator output ({s})\n{s}\n", .{ tool, @errorName(e), run_res.stderr });
@@ -323,10 +323,10 @@ pub fn run(
                 "Options:\n" ++
                     "  --corpus PATH        Evaluate custom JSON corpus instead of built-in corpus\n" ++
                     "  --emu-results PATH   Score emulator trace JSON alongside float and host_i8\n" ++
-                    "  --emu-log PATH       Extract EMU_TRACE/EMU_BENCH/ra8-report JSON from UART log\n" ++
-                    "  --emu-bin BIN        Path to ra8_emulator binary (requires --emu-elf)\n" ++
+                    "  --emu-log PATH       Extract EMU_TRACE/EMU_BENCH/emu-report JSON from UART log\n" ++
+                    "  --emu-bin BIN        Path to target emulator binary (requires --emu-elf)\n" ++
                     "  --emu-elf ELF        Path to ARM translate_eval_e2e.elf target binary\n" ++
-                    "  --emu-part PART      Target part profile for ra8_emulator (e.g. ra8p1)\n" ++
+                    "  --emu-part PART      Target part profile for emulator\n" ++
                     "  --manifests PATH     Include Vela .npub model_manifests.json SRAM/OSPI budget\n" ++
                     "  --emit-tpak PATH     Write deterministic TPAK v1 corpus binary for target runs\n" ++
                     "  --json               Emit machine-readable JSON summary\n" ++
@@ -401,7 +401,7 @@ pub fn run(
                 };
                 defer allocator.free(lb);
                 bench_summary.target_trace = bench.extractBenchFromLog(allocator, lb) catch null;
-                bench_summary.ra8_report = bench.parseRa8ReportFromLog(allocator, lb) catch null;
+                bench_summary.emu_report = bench.parseEmuReportFromLog(allocator, lb) catch null;
                 const extracted = tpak.extractTraceFromLog(allocator, lb) catch |e| {
                     try err.print("{s}: invalid emu-log '{s}': {s}\n", .{ tool, lp, @errorName(e) });
                     return 1;

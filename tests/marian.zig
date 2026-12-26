@@ -3,13 +3,14 @@
 //!
 //! Host unit tests verifying `TMNT` serialization/validation, pure IEEE math
 //! approximations, `@Vector` vs scalar `dotI8` parity, PreNorm/PostNorm inference,
-//! and independent `f64` Transformer parity for `RA8FW-676`.
+//! and independent `f64` Transformer parity.
 
 const std = @import("std");
-const ops = @import("marian_ops");
-const cont = @import("marian_container");
-const marian = @import("marian");
-const err_mod = @import("err");
+const fw_translate = @import("fw_translate");
+const ops = fw_translate.marian_ops;
+const cont = fw_translate.marian_container;
+const marian = fw_translate.marian;
+const err_mod = fw_translate.err;
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;

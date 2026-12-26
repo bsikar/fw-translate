@@ -4,11 +4,11 @@
 //! Batched Marian NMT bubble queue orchestrator: shared-weight streaming per
 //! decoder step, independent slot completion + chapter queue refill, optional
 //! `TSLT` shortlist pruning, optional beam search (`2..4`), and weight-bytes-per-step
-//! reporting (`RA8FW-674`).
+//! reporting.
 
-const ops = @import("marian_ops");
-const bp = @import("marian_batch_plan");
-const step = @import("marian_batch_step");
+const ops = @import("marian_ops.zig");
+const bp = @import("marian_batch_plan.zig");
+const step = @import("marian_batch_step.zig");
 
 pub const Error = bp.Error;
 pub const TmntView = bp.TmntView;

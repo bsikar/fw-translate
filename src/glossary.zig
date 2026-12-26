@@ -6,10 +6,10 @@
 //! Zero dynamic memory allocation across both in-memory tables and wire views.
 
 const std = @import("std");
-const crc32 = @import("crc32");
-const err_mod = @import("err");
-const sidecar = @import("sidecar");
-const lang_mod = @import("lang");
+const crc32 = @import("crc32.zig");
+const err_mod = @import("err.zig");
+const sidecar = @import("sidecar.zig");
+const lang_mod = @import("lang.zig");
 
 pub const Error = err_mod.TranslateError;
 pub const Language = sidecar.Language;
@@ -124,7 +124,7 @@ const honorific_patterns = [_]HonorificPattern{
 };
 
 /// Wire / table record indexing one source -> English term inside `TGL1` pool.
-pub const EntryRecord = extern struct {
+pub const EntryRecord = struct {
     src_off: u16,
     src_len: u16,
     eng_off: u16,
@@ -134,7 +134,7 @@ pub const EntryRecord = extern struct {
 };
 
 /// Substituted placeholder mapping recorded during masking and consumed during restore.
-pub const SubstitutionItem = extern struct {
+pub const SubstitutionItem = struct {
     entry_index: u16,
     honorific: u8,
     reserved: u8 = 0,

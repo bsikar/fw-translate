@@ -106,7 +106,7 @@ def encode_tchr(
 
     Args:
         tokens: Ordered class glyph strings (blank entry must be "").
-        ocr_model: Script ID matching `fw_translate_ocr_model_t` (1=ko, 2=ja, 3=zh).
+        ocr_model: Script ID matching `lang.OcrModel` (1=ko, 2=ja, 3=zh).
         blank_index: Class index representing the CTC blank symbol.
         unk_index: Unknown glyph class index or `TCHR_INDEX_NONE`.
 

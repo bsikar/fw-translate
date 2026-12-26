@@ -34,7 +34,7 @@ from containers import (
     TVOC_RECORD_BYTES,
 )
 
-K_METASPACE = "\u2581"
+METASPACE = "\u2581"
 _KIND_NORMAL = 0
 _KIND_UNKNOWN = 1
 _KIND_CONTROL = 2
@@ -156,7 +156,7 @@ class TvocReader:
         escape_ws = (self.flags & TVOC_FLAG_ESCAPE_WS) != 0
         add_dummy = (self.flags & TVOC_FLAG_ADD_DUMMY_PREFIX) != 0
         norm_fw = (self.flags & TVOC_FLAG_NORM_FULLWIDTH) != 0
-        ws_rep = K_METASPACE if escape_ws else " "
+        ws_rep = METASPACE if escape_ws else " "
 
         out: list[str] = []
         has_content = False
@@ -297,9 +297,9 @@ class TvocReader:
                 saw_content = True
             elif piece.kind in (_KIND_NORMAL, _KIND_USER_DEFINED):
                 txt = piece.text
-                if not saw_content and strip_dummy and txt.startswith(K_METASPACE):
-                    txt = txt[len(K_METASPACE) :]
-                parts.append(txt.replace(K_METASPACE, " ") if escape_ws else txt)
+                if not saw_content and strip_dummy and txt.startswith(METASPACE):
+                    txt = txt[len(METASPACE) :]
+                parts.append(txt.replace(METASPACE, " ") if escape_ws else txt)
                 saw_content = True
             elif piece.kind == _KIND_BYTE:
                 byte_run.append(int(piece.text[3:5], 16))
@@ -321,7 +321,7 @@ class TmntSlotView:
 
 
 class TmntRunner:
-    """Host quantized int8 executor mirroring `libs/core/fw_translate/src/internal/marian.zig`."""
+    """Host quantized int8 executor mirroring `src/marian.zig`."""
 
     def __init__(self, raw: bytes) -> None:
         """Parse, verify CRC-32, and bind all tensors from a `TMNT` buffer."""
@@ -470,15 +470,15 @@ class TmntRunner:
         row = (emb.array[tok_id].astype(np.int32) - emb.zero_point).astype(np.float32)
         return (row * np.float32(emb.scale)) * amp + pv
 
-    def _attend(self, q_vec: np.ndarray, k_seq: np.ndarray, v_seq: np.ndarray) -> np.ndarray:
-        """Compute multi-head scaled dot-product attention over `k_seq`, `v_seq`."""
+    def _attend(self, q_vec: np.ndarray, key_seq: np.ndarray, v_seq: np.ndarray) -> np.ndarray:
+        """Compute multi-head scaled dot-product attention over `key_seq`, `v_seq`."""
         heads = self.num_heads
         hd = self.d_model // heads
         inv_sq = np.float32(1.0 / math.sqrt(hd))
         q_h = q_vec.reshape(heads, hd)
-        k_h = k_seq.reshape(-1, heads, hd)
+        key_h = key_seq.reshape(-1, heads, hd)
         v_h = v_seq.reshape(-1, heads, hd)
-        scores = np.einsum("hd,thd->ht", q_h, k_h) * inv_sq
+        scores = np.einsum("hd,thd->ht", q_h, key_h) * inv_sq
         scores = scores - scores.max(axis=1, keepdims=True)
         probs = np.exp(scores)
         probs = probs / probs.sum(axis=1, keepdims=True)
@@ -496,7 +496,7 @@ class TmntRunner:
                 if pre_norm
                 else enc
             )
-            k_seq = np.stack(
+            key_seq = np.stack(
                 [self._matvec(x_in[s], base + 2, base + 3) for s in range(len(src_ids))]
             )
             v_seq = np.stack(
@@ -505,7 +505,7 @@ class TmntRunner:
             sub = np.stack(
                 [
                     self._matvec(
-                        self._attend(self._matvec(x_in[s], base + 0, base + 1), k_seq, v_seq),
+                        self._attend(self._matvec(x_in[s], base + 0, base + 1), key_seq, v_seq),
                         base + 6,
                         base + 7,
                     )

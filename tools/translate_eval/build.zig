@@ -11,21 +11,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const translate_dep = b.dependency("fw_translate", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const translate_lib = translate_dep.artifact("fw_translate");
+    const translate_mod = b.dependency("fw_translate", .{}).module("fw_translate");
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
+    exe_mod.addImport("fw_translate", translate_mod);
     exe_mod.addAnonymousImport("eval_corpus", .{
         .root_source_file = b.path("corpus/eval_corpus.json"),
     });
-    exe_mod.linkLibrary(translate_lib);
 
     const executable = b.addExecutable(.{
         .name = "translate_eval",
@@ -47,10 +43,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    eval_mod.addImport("fw_translate", translate_mod);
     eval_mod.addAnonymousImport("eval_corpus", .{
         .root_source_file = b.path("corpus/eval_corpus.json"),
     });
-    eval_mod.linkLibrary(translate_lib);
 
     const eval_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/eval.zig"),
@@ -59,7 +55,6 @@ pub fn build(b: *std.Build) void {
     });
     eval_test_mod.addOptions("tool_options", test_options);
     eval_test_mod.addImport("eval", eval_mod);
-    eval_test_mod.linkLibrary(translate_lib);
 
     const eval_tests = b.addTest(.{ .root_module = eval_test_mod });
     const test_step = b.step("test", "Run translate_eval unit and CLI integration tests");
@@ -71,7 +66,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     bounds_test_mod.addImport("eval", eval_mod);
-    bounds_test_mod.linkLibrary(translate_lib);
     const bounds_tests = b.addTest(.{ .root_module = bounds_test_mod });
     test_step.dependOn(&b.addRunArtifact(bounds_tests).step);
 }

@@ -2,15 +2,15 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Freestanding `TRN1` manga/webtoon translation overlay renderer and English
-//! text fitter over `fw_widget` `Paint` callbacks. Performs zero heap
+//! text fitter over `Paint` callbacks. Performs zero heap
 //! allocations, fills speech/thought bubble masks clean, fits English text
-//! across the `fw_widget` / `fw_gfx` font ladder (including tall narrow
+//! across the configured font ladder (including tall narrow
 //! vertical-Japanese bubbles), and emits minimal per-bubble damage rects.
 
 const std = @import("std");
-const err_mod = @import("err");
-const sidecar = @import("sidecar");
-const overlay_mask = @import("overlay_mask");
+const err_mod = @import("err.zig");
+const sidecar = @import("sidecar.zig");
+const overlay_mask = @import("overlay_mask.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -23,15 +23,15 @@ pub const default_border: u32 = 0x000000;
 pub const fit_flag_hard_wrapped: u8 = 1 << 0;
 pub const fit_flag_clipped: u8 = 1 << 1;
 
-/// Rectangle matching `fw_ui_rect_t`.
-pub const Rect = extern struct {
+/// Rectangle in pixel coordinates.
+pub const Rect = struct {
     x: i32,
     y: i32,
     w: i32,
     h: i32,
 };
 
-/// Text alignment matching `fw_widget_align_t`.
+/// Text alignment for overlay rendering.
 pub const Alignment = enum(u8) {
     left = 0,
     center = 1,
@@ -47,7 +47,7 @@ pub const Alignment = enum(u8) {
     }
 };
 
-/// Font family matching `fw_widget_text_face_t`.
+/// Font family for overlay rendering.
 pub const Face = enum(u8) {
     sans = 0,
     serif = 1,
@@ -61,7 +61,7 @@ pub const Face = enum(u8) {
     }
 };
 
-/// Font weight matching `fw_widget_text_weight_t`.
+/// Font weight for overlay rendering.
 pub const Weight = enum(u8) {
     regular = 0,
     bold = 1,
@@ -75,7 +75,7 @@ pub const Weight = enum(u8) {
     }
 };
 
-/// Text size selector matching `fw_widget_text_size_t`.
+/// Text size selector for overlay rendering.
 pub const TextSize = enum(u8) {
     default = 0,
     size_1 = 1,
@@ -90,7 +90,7 @@ pub const TextSize = enum(u8) {
     ui_30 = 10,
 };
 
-/// Pixel format matching `fw_widget_pixel_format_t`.
+/// Pixel format for overlay rendering.
 pub const PixelFormat = enum(u8) {
     gray4 = 0,
     gray8 = 1,
@@ -99,8 +99,8 @@ pub const PixelFormat = enum(u8) {
     argb8888 = 4,
 };
 
-/// Per-canvas capability flags matching `fw_widget_canvas_caps_t`.
-pub const CanvasCaps = extern struct {
+/// Per-canvas capability flags for overlay rendering.
+pub const CanvasCaps = struct {
     pixel_format: PixelFormat = .gray8,
     color: u8 = 0,
     alpha: u8 = 0,
@@ -111,26 +111,26 @@ pub const CanvasCaps = extern struct {
     clip: u8 = 0,
 };
 
-/// Drawing vtable matching `fw_widget_paint_t` byte for byte.
-pub const Paint = extern struct {
+/// Drawing vtable for bubble overlay rendering.
+pub const Paint = struct {
     user: ?*anyopaque,
-    fill_rect: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) callconv(.c) void,
-    draw_text: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, fg: u32, bg: u32) callconv(.c) void,
-    text_size: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, out_w: *i32, out_h: *i32) callconv(.c) void,
-    draw_text_face: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, fg: u32, bg: u32) callconv(.c) void = null,
-    text_size_face: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, face: u8, out_w: *i32, out_h: *i32) callconv(.c) void = null,
-    draw_text_style: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) callconv(.c) void = null,
-    text_size_style: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, face: u8, weight: u8, size: u8, out_w: *i32, out_h: *i32) callconv(.c) void = null,
-    draw_line: ?*const fn (user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) callconv(.c) void = null,
-    blit: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, pixels: [*]const u8, stride: i32, format: u8) callconv(.c) void = null,
-    push_clip: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32) callconv(.c) void = null,
-    pop_clip: ?*const fn (user: ?*anyopaque) callconv(.c) void = null,
-    fill_rect_alpha: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) callconv(.c) void = null,
+    fill_rect: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void,
+    draw_text: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, fg: u32, bg: u32) void,
+    text_size: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, out_w: *i32, out_h: *i32) void,
+    draw_text_face: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, fg: u32, bg: u32) void = null,
+    text_size_face: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, face: u8, out_w: *i32, out_h: *i32) void = null,
+    draw_text_style: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void = null,
+    text_size_style: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, face: u8, weight: u8, size: u8, out_w: *i32, out_h: *i32) void = null,
+    draw_line: ?*const fn (user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void = null,
+    blit: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, pixels: [*]const u8, stride: i32, format: u8) void = null,
+    push_clip: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32) void = null,
+    pop_clip: ?*const fn (user: ?*anyopaque) void = null,
+    fill_rect_alpha: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) void = null,
     caps: ?*const CanvasCaps = null,
 };
 
-/// Visual configuration matching `fw_translate_overlay_style_t`.
-pub const Style = extern struct {
+/// Visual configuration .
+pub const Style = struct {
     fg_color: u32 = default_fg,
     bg_color: u32 = default_bg,
     border_color: u32 = default_border,
@@ -144,8 +144,8 @@ pub const Style = extern struct {
     reserved: [2]u8 = .{ 0, 0 },
 };
 
-/// Bubble geometry matching `fw_translate_overlay_bubble_spec_t`.
-pub const BubbleSpec = extern struct {
+/// Bubble geometry .
+pub const BubbleSpec = struct {
     x: u16,
     y: u16,
     w: u16,
@@ -156,8 +156,8 @@ pub const BubbleSpec = extern struct {
     reserved: u32 = 0,
 };
 
-/// Fit search result matching `fw_translate_overlay_fit_t`.
-pub const FitResult = extern struct {
+/// Fit search result .
+pub const FitResult = struct {
     font_size_px: u16 = 0,
     line_count: u16 = 0,
     max_line_width: u16 = 0,

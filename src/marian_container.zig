@@ -5,8 +5,8 @@
 //! validator, and deterministic test/tool serializer.
 
 const std = @import("std");
-const crc32 = @import("crc32");
-const err_mod = @import("err");
+const crc32 = @import("crc32.zig");
+const err_mod = @import("err.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -119,8 +119,8 @@ pub const DType = enum(u8) {
     }
 };
 
-/// ABI metadata struct matching `fw_translate_marian_header_t`.
-pub const MarianHeader = extern struct {
+/// Parsed `TMNT` container header metadata.
+pub const MarianHeader = struct {
     total_bytes: u32 = 0,
     meta_crc32: u32 = 0,
     payload_crc32: u32 = 0,
@@ -144,8 +144,8 @@ pub const MarianHeader = extern struct {
     reserved: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
 };
 
-/// ABI execution stats struct matching `fw_translate_marian_stats_t`.
-pub const MarianStats = extern struct {
+/// Decode execution statistics.
+pub const MarianStats = struct {
     weight_bytes_read: u64 = 0,
     generated_tokens: u32 = 0,
     stopped_on_eos: u8 = 0,
@@ -410,8 +410,8 @@ pub const TmntView = struct {
     fn expectProjAndLnBlock(self: TmntView, base: usize, rows: usize, cols: usize) Error!void {
         try self.expectTensor(base + 0, true, .i8, rows, cols); // q_w
         try self.expectTensor(base + 1, false, .f32, rows, 1); // q_b
-        try self.expectTensor(base + 2, true, .i8, rows, cols); // k_w
-        try self.expectTensor(base + 3, false, .f32, rows, 1); // k_b
+        try self.expectTensor(base + 2, true, .i8, rows, cols); // key_w
+        try self.expectTensor(base + 3, false, .f32, rows, 1); // key_b
         try self.expectTensor(base + 4, true, .i8, rows, cols); // v_w
         try self.expectTensor(base + 5, false, .f32, rows, 1); // v_b
         try self.expectTensor(base + 6, true, .i8, rows, cols); // o_w

@@ -1,16 +1,17 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Host unit tests verifying `RA8FW-674`: `lnF32` / `matVecI8Batch` parity,
+//! Host unit tests verifying `lnF32` / `matVecI8Batch` parity,
 //! `TSLT` shortlist parsing & pruning savings, batched queue refill equivalence
-//! with single-sequence greedy decode (`RA8FW-676`), beam search (`2..4`) with
+//! with single-sequence greedy decode, beam search (`2..4`) with
 //! zero-copy KV tracing, and per-step `weight_bytes_read` reporting.
 
 const std = @import("std");
-const ops = @import("marian_ops");
-const cont = @import("marian_container");
-const marian = @import("marian");
-const batch = @import("marian_batch");
+const fw_translate = @import("fw_translate");
+const ops = fw_translate.marian_ops;
+const cont = fw_translate.marian_container;
+const marian = fw_translate.marian;
+const batch = fw_translate.marian_batch;
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -259,7 +260,7 @@ test "batched queue decode with refill matches single-sequence greedy bit-for-bi
             .{ .off = 11, .len = 3, .cap = 5 },
         };
 
-        // Reference outputs from RA8FW-676 single-sequence greedyDecode.
+        // Reference outputs from single-sequence greedyDecode.
         const single_wb = try marian.minWorkBytes(view, 4, 5);
         const single_work = try alloc.alloc(u8, single_wb);
         defer alloc.free(single_work);

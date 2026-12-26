@@ -5,8 +5,8 @@
 //! lexicographical prefix/exact lookup primitives, and in-place writer.
 
 const std = @import("std");
-const crc32 = @import("crc32");
-const err_mod = @import("err");
+const crc32 = @import("crc32.zig");
+const err_mod = @import("err.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -28,7 +28,7 @@ pub const flag_valid_mask: u8 = 0x1F;
 pub const default_flags: u8 =
     flag_add_dummy_prefix | flag_remove_extra_ws | flag_escape_ws;
 
-const k_default_min_score: f32 = -10.0;
+const default_min_score: f32 = -10.0;
 
 /// SentencePiece subword model family stored in a `TVOC` container.
 pub const ModelType = enum(u8) {
@@ -67,21 +67,6 @@ pub const PieceKind = enum(u8) {
 };
 
 /// Validated metadata extracted from a `TVOC` header.
-/// ABI representation of `fw_translate_vocab_header_t`.
-pub const VocabHeaderAbi = extern struct {
-    total_bytes: u32,
-    container_crc32: u32,
-    vocab_size: u32,
-    unk_id: u32,
-    bos_id: u32,
-    eos_id: u32,
-    pad_id: u32,
-    min_normal_score: f32,
-    model_type: u8,
-    flags: u8,
-    reserved: [2]u8,
-};
-
 pub const VocabHeader = struct {
     total_bytes: u32,
     container_crc32: u32,
@@ -361,7 +346,7 @@ pub fn writeVocab(cfg: VocabConfig, pieces: []const PieceInput, out_buf: []u8) E
     if (cfg.eos_id != none_id and cfg.eos_id >= vocab_size) return error.InvalidArg;
     if (cfg.pad_id != none_id and cfg.pad_id >= vocab_size) return error.InvalidArg;
 
-    var min_normal: f32 = k_default_min_score;
+    var min_normal: f32 = default_min_score;
     var saw_normal = false;
     for (pieces) |p| {
         if (!std.math.isFinite(p.score)) return error.InvalidArg;

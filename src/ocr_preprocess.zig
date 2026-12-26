@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const err_mod = @import("err");
+const err_mod = @import("err.zig");
 
 /// Stack staging capacity (bytes) for fused crop+resize+quantize streaming.
 /// Multiple of 12 and 16 so every full chunk saturates SIMD vector loops.
@@ -86,15 +86,15 @@ pub const CoordMode = enum(u8) {
 };
 
 /// Axis-aligned pixel rectangle inside a decoded source image.
-pub const Rect = extern struct {
+pub const Rect = struct {
     x: u16 = 0,
     y: u16 = 0,
     width: u16 = 0,
     height: u16 = 0,
 };
 
-/// Source image geometry and row stride metadata (pointer-free for ABI parity).
-pub const ImageSpec = extern struct {
+/// Source image geometry and row stride metadata.
+pub const ImageSpec = struct {
     stride_bytes: u32 = 0,
     width: u16 = 0,
     height: u16 = 0,
@@ -103,7 +103,7 @@ pub const ImageSpec = extern struct {
 };
 
 /// Target tensor resize, channel conversion, and rotation parameters.
-pub const PreprocessCfg = extern struct {
+pub const PreprocessCfg = struct {
     dst_width: u16 = 0,
     dst_height: u16 = 0,
     dst_format: u8 = @backingInt(PixelFormat.gray8),
@@ -113,7 +113,7 @@ pub const PreprocessCfg = extern struct {
 };
 
 /// Floating-point input normalization and TFLite affine int8 quantization parameters.
-pub const QuantParams = extern struct {
+pub const QuantParams = struct {
     mean: [3]f32 = .{ 0.0, 0.0, 0.0 },
     inv_std: [3]f32 = .{ 1.0, 1.0, 1.0 },
     input_scale: f32 = 1.0 / 255.0,

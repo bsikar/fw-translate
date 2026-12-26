@@ -1,12 +1,10 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Unit and C ABI tests for CTC per-script `TCHR` tables and greedy decoding.
+//! Unit tests for CTC per-script `TCHR` tables and greedy decoding.
 
 const std = @import("std");
-const abi = @import("ctc_decode_abi");
-const ctc = @import("ctc_decode");
-const err_mod = @import("err");
+const ctc = @import("fw_translate").ctc_decode;
 
 fn buildCharset(
     opts: ctc.CharsetWriteOpts,
@@ -212,33 +210,18 @@ test "CTC probs mode, all-blank frame sequence, and expNegF32 match reference ma
     try std.testing.expectEqual(@as(u8, 1), blank_res.low_confidence);
 }
 
-test "C ABI CTC exports enforce null precedence, validation errors, and no-write on error" {
+test "CTC decode enforces validation errors and no-write on error" {
     const glyphs = [_][]const u8{ "", "\xe4\xb8\xad", "\xe6\x96\x87" };
     var wire: [128]u8 = undefined;
     const tchr_len = try ctc.writeCharset(.{ .ocr_model = .chinese, .blank_index = 0 }, &glyphs, &wire);
 
-    var hdr: abi.CharsetHeader = std.mem.zeroes(abi.CharsetHeader);
-    hdr.class_count = 999;
-    try std.testing.expectEqual(err_mod.k_ra8_err_null_ptr, abi.fw_translate_ctc_charset_open(&wire, tchr_len, null));
-    try std.testing.expectEqual(err_mod.k_ra8_err_null_ptr, abi.fw_translate_ctc_charset_open(null, tchr_len, &hdr));
-    try std.testing.expectEqual(err_mod.k_ra8_err_invalid_size, abi.fw_translate_ctc_charset_open(null, 0, &hdr));
-    try std.testing.expectEqual(@as(u32, 999), hdr.class_count);
+    const view = try ctc.CharsetView.open(wire[0..tchr_len]);
+    try std.testing.expectEqual(@as(u32, 3), view.header.class_count);
+    try std.testing.expectEqual(@as(u8, 3), view.header.ocr_model);
+    try std.testing.expectError(error.OutOfRange, view.glyphAt(3));
+    try std.testing.expectEqualStrings("\xe4\xb8\xad", try view.glyphAt(1));
 
-    try std.testing.expectEqual(err_mod.k_ra8_ok, abi.fw_translate_ctc_charset_open(&wire, tchr_len, &hdr));
-    try std.testing.expectEqual(@as(u32, 3), hdr.class_count);
-    try std.testing.expectEqual(@as(u8, 3), hdr.ocr_model);
-
-    var g_ptr: ?[*]const u8 = null;
-    var g_len: u16 = 77;
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_range_check_failed,
-        abi.fw_translate_ctc_charset_glyph(&wire, tchr_len, 3, &g_ptr, &g_len),
-    );
-    try std.testing.expectEqual(@as(u16, 77), g_len);
-    try std.testing.expectEqual(err_mod.k_ra8_ok, abi.fw_translate_ctc_charset_glyph(&wire, tchr_len, 1, &g_ptr, &g_len));
-    try std.testing.expectEqualStrings("\xe4\xb8\xad", g_ptr.?[0..g_len]);
-
-    const cfg: abi.DecodeCfg = .{
+    const cfg: ctc.DecodeCfg = .{
         .time_steps = 2,
         .class_stride = 0,
         .score_mode = 0,
@@ -248,53 +231,33 @@ test "C ABI CTC exports enforce null precedence, validation errors, and no-write
     };
     const logits_i8 = [_]i8{ -10, 20, -10, -10, -10, 20 };
     var out_buf = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
-    var res: abi.DecodeResult = std.mem.zeroes(abi.DecodeResult);
-    res.text_bytes = 555;
 
-    // Null checks take precedence over everything.
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_null_ptr,
-        abi.fw_translate_ctc_decode_i8(&wire, tchr_len, &logits_i8, 6, 0.5, 0, &cfg, &out_buf, 6, null),
-    );
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_null_ptr,
-        abi.fw_translate_ctc_decode_i8(&wire, tchr_len, &logits_i8, 6, 0.5, 0, null, &out_buf, 6, &res),
-    );
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_null_ptr,
-        abi.fw_translate_ctc_decode_i8(&wire, tchr_len, null, 6, 0.5, 0, &cfg, &out_buf, 6, &res),
-    );
-
-    // Output buffer too small must leave BOTH out_buf and out_result untouched!
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_invalid_size,
-        abi.fw_translate_ctc_decode_i8(&wire, tchr_len, &logits_i8, 6, 0.5, 0, &cfg, &out_buf, 5, &res),
+    // Output buffer too small must leave out_buf untouched.
+    try std.testing.expectError(
+        error.InvalidSize,
+        ctc.decodeI8(view, &logits_i8, 0.5, 0, cfg, out_buf[0..5]),
     );
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF }, &out_buf);
-    try std.testing.expectEqual(@as(u32, 555), res.text_bytes);
 
     // Script mismatch fails validation without touching out_buf.
     var bad_cfg = cfg;
     bad_cfg.expected_ocr_model = 1;
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_validation_failed,
-        abi.fw_translate_ctc_decode_i8(&wire, tchr_len, &logits_i8, 6, 0.5, 0, &bad_cfg, &out_buf, 6, &res),
+    try std.testing.expectError(
+        error.ValidationFailed,
+        ctc.decodeI8(view, &logits_i8, 0.5, 0, bad_cfg, &out_buf),
     );
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF }, &out_buf);
 
     // Valid i8 decode succeeds and matches exact UTF-8 output.
-    try std.testing.expectEqual(
-        err_mod.k_ra8_ok,
-        abi.fw_translate_ctc_decode_i8(&wire, tchr_len, &logits_i8, 6, 0.5, 0, &cfg, &out_buf, 6, &res),
-    );
+    const res = try ctc.decodeI8(view, &logits_i8, 0.5, 0, cfg, &out_buf);
     try std.testing.expectEqualStrings("\xe4\xb8\xad\xe6\x96\x87", out_buf[0..res.text_bytes]);
 
-    // NaN in float logits fails with invalid_arg without touching out_buf.
+    // NaN in float logits fails with InvalidArg without touching out_buf.
     const nan_logits = [_]f32{ -1, 10, -1, std.math.nan(f32), -1, 10 };
     @memset(&out_buf, 0x5A);
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_invalid_arg,
-        abi.fw_translate_ctc_decode_f32(&wire, tchr_len, &nan_logits, 6, &cfg, &out_buf, 6, &res),
+    try std.testing.expectError(
+        error.InvalidArg,
+        ctc.decodeF32(view, &nan_logits, cfg, &out_buf),
     );
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A }, &out_buf);
 }

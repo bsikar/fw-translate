@@ -5,8 +5,9 @@
 //! `Surface` (ARGB8888) and `EinkSurface` (packed gray4) test canvases.
 
 const std = @import("std");
-const overlay = @import("overlay");
-const sidecar = @import("sidecar");
+const fw_translate = @import("fw_translate");
+const overlay = fw_translate.overlay;
+const sidecar = fw_translate.sidecar;
 const gfx = @import("test_surface.zig");
 
 comptime {

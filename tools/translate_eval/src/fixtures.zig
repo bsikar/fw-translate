@@ -2,10 +2,14 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Deterministic builders for `TCHR`, `TVOC`, `TMNT`, and quantized/float
-//! activation maps consumed by `libs/core/fw_translate` C ABI calls.
+//! activation maps consumed by `fw_translate`.
 
 const std = @import("std");
-const c = @import("ra8_translate_c.zig");
+const fw = @import("fw_translate");
+const lang_mod = fw.lang;
+const ctc_mod = fw.ctc_decode;
+const vocab_mod = fw.vocab;
+const marian_cont = fw.marian_container;
 const corpus = @import("corpus.zig");
 const metrics = @import("metrics.zig");
 
@@ -17,19 +21,8 @@ pub const tmnt_max_seq: usize = 16;
 pub const tmnt_enc_layers: usize = 1;
 pub const tmnt_dec_layers: usize = 1;
 
-/// IEEE 802.3 CRC-32 matching `libs/core/fw_translate/src/internal/crc32.zig`.
-pub fn crc32Ieee(data: []const u8) u32 {
-    var crc: u32 = 0xFFFF_FFFF;
-    for (data) |byte| {
-        crc ^= byte;
-        var bit: u32 = 0;
-        while (bit < 8) : (bit += 1) {
-            const mask: u32 = if ((crc & 1) != 0) 0xEDB8_8320 else 0;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    return ~crc;
-}
+/// IEEE 802.3 CRC-32 forwarded from `fw_translate.crc32`.
+pub const crc32Ieee = fw.crc32.crc32;
 
 fn writeU16(buf: []u8, off: usize, v: u16) void {
     std.mem.writeInt(u16, buf[off..][0..2], v, .little);
@@ -43,7 +36,7 @@ fn writeF32(buf: []u8, off: usize, v: f32) void {
     writeU32(buf, off, @bitCast(v));
 }
 
-/// Quantize finite float value to affine `int8_t` centered around zero point.
+/// Quantize finite float value to affine `i8` centered around zero point.
 pub fn quantizeF32ToI8(val: f32, scale: f32, zp: i8) i8 {
     if (!std.math.isFinite(scale) or scale <= 0.0) return zp;
     if (std.math.isNan(val)) return zp;
@@ -53,7 +46,7 @@ pub fn quantizeF32ToI8(val: f32, scale: f32, zp: i8) i8 {
     return @intFromFloat(scaled);
 }
 
-/// Build float32 and quantized `int8_t` activation maps for a page.
+/// Build float32 and quantized `i8` activation maps for a page.
 pub const DetMaps = struct {
     f32_map: []f32,
     i8_map: []i8,
@@ -124,15 +117,15 @@ pub const OcrCase = struct {
 };
 
 fn ocrModelForLang(lang: []const u8) u8 {
-    if (std.mem.eql(u8, lang, "ja")) return c.ocr_japanese;
-    if (std.mem.eql(u8, lang, "zh")) return c.ocr_chinese;
-    return c.ocr_korean;
+    if (std.mem.eql(u8, lang, "ja")) return @backingInt(lang_mod.OcrModel.japanese);
+    if (std.mem.eql(u8, lang, "zh")) return @backingInt(lang_mod.OcrModel.chinese);
+    return @backingInt(lang_mod.OcrModel.korean);
 }
 
 pub fn nmtModelForLang(lang: []const u8) u8 {
-    if (std.mem.eql(u8, lang, "ja")) return c.nmt_ja_en;
-    if (std.mem.eql(u8, lang, "zh")) return c.nmt_zh_en;
-    return c.nmt_ko_en;
+    if (std.mem.eql(u8, lang, "ja")) return @backingInt(lang_mod.NmtModel.ja_en);
+    if (std.mem.eql(u8, lang, "zh")) return @backingInt(lang_mod.NmtModel.zh_en);
+    return @backingInt(lang_mod.NmtModel.ko_en);
 }
 
 /// Build `TCHR` container and `[T, C]` float32 + quantized int8 CTC logits for one line.
@@ -188,29 +181,29 @@ pub fn buildOcrCase(
     var pool_bytes: usize = 0;
     for (glyphs.items) |g| pool_bytes += g.len;
     const offsets_bytes = (glyphs.items.len + 1) * 4;
-    const pool_off = c.ctc_header_bytes + offsets_bytes;
+    const pool_off = ctc_mod.header_bytes + offsets_bytes;
     const total = pool_off + pool_bytes;
     const tchr_buf = try allocator.alloc(u8, total);
     errdefer allocator.free(tchr_buf);
     @memset(tchr_buf, 0);
 
-    writeU32(tchr_buf, c.ctc_header_bytes, 0);
+    writeU32(tchr_buf, ctc_mod.header_bytes, 0);
     var cursor: usize = 0;
     for (glyphs.items, 0..) |g, gi| {
         if (g.len > 0) @memcpy(tchr_buf[pool_off + cursor ..][0..g.len], g);
         cursor += g.len;
-        writeU32(tchr_buf, c.ctc_header_bytes + (gi + 1) * 4, @intCast(cursor));
+        writeU32(tchr_buf, ctc_mod.header_bytes + (gi + 1) * 4, @intCast(cursor));
     }
 
-    writeU32(tchr_buf, 0, c.ctc_magic);
-    writeU16(tchr_buf, 4, c.ctc_version);
+    writeU32(tchr_buf, 0, ctc_mod.magic);
+    writeU16(tchr_buf, 4, ctc_mod.version);
     writeU16(tchr_buf, 6, 0);
     writeU32(tchr_buf, 8, @intCast(total));
     writeU32(tchr_buf, 12, 0);
     tchr_buf[16] = ocrModelForLang(lang);
     writeU32(tchr_buf, 20, count);
     writeU32(tchr_buf, 24, 0);
-    writeU32(tchr_buf, 28, c.ctc_index_none);
+    writeU32(tchr_buf, 28, ctc_mod.index_none);
     writeU32(tchr_buf, 32, @intCast(pool_bytes));
     writeU32(tchr_buf, 12, crc32Ieee(tchr_buf));
 
@@ -304,7 +297,7 @@ fn buildTvocFromPieces(
     var min_score: f32 = -10.0;
     var saw_normal = false;
     for (pieces, 0..) |p, i| {
-        if (p.kind == c.tok_piece_normal and (!saw_normal or p.score < min_score)) {
+        if (p.kind == @backingInt(vocab_mod.PieceKind.normal) and (!saw_normal or p.score < min_score)) {
             min_score = p.score;
             saw_normal = true;
         }
@@ -332,17 +325,17 @@ fn buildTvocFromPieces(
     }
 
     const total = pool_off + pool_len;
-    const flags = c.tok_flag_add_dummy_prefix | c.tok_flag_remove_extra_ws | c.tok_flag_escape_ws;
+    const flags = vocab_mod.flag_add_dummy_prefix | vocab_mod.flag_remove_extra_ws | vocab_mod.flag_escape_ws;
     writeU32(out, 0, 0x434F_5654);
     writeU16(out, 4, 1);
-    out[6] = c.tok_unigram;
+    out[6] = @backingInt(vocab_mod.ModelType.unigram);
     out[7] = flags;
     writeU32(out, 8, @intCast(total));
     writeU32(out, 16, @intCast(count));
     writeU32(out, 20, 0);
     writeU32(out, 24, bos_id);
     writeU32(out, 28, eos_id);
-    writeU32(out, 32, c.tok_id_none);
+    writeU32(out, 32, vocab_mod.none_id);
     writeF32(out, 36, min_score);
     writeU32(out, 40, @intCast(table_off));
     writeU32(out, 44, @intCast(sorted_off));
@@ -358,7 +351,7 @@ fn walshSign(row: usize, col: usize) f32 {
 }
 
 const TensorSpec = struct {
-    dtype: u8 = c.marian_dtype_none,
+    dtype: u8 = @backingInt(marian_cont.DType.none),
     rows: u32 = 0,
     cols: u32 = 0,
     scale: f32 = 1.0,
@@ -381,13 +374,13 @@ pub fn buildNmtCase(
         pieces.deinit(allocator);
     }
 
-    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "<unk>"), .score = 0.0, .kind = c.tok_piece_unknown });
-    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "<s>"), .score = 0.0, .kind = c.tok_piece_control });
-    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "</s>"), .score = 0.0, .kind = c.tok_piece_control });
-    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "\xe2\x96\x81"), .score = -2.0, .kind = c.tok_piece_normal });
+    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "<unk>"), .score = 0.0, .kind = @backingInt(vocab_mod.PieceKind.unknown) });
+    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "<s>"), .score = 0.0, .kind = @backingInt(vocab_mod.PieceKind.control) });
+    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "</s>"), .score = 0.0, .kind = @backingInt(vocab_mod.PieceKind.control) });
+    try pieces.append(allocator, .{ .text = try allocator.dupe(u8, "\xe2\x96\x81"), .score = -2.0, .kind = @backingInt(vocab_mod.PieceKind.normal) });
 
     const src_piece = try std.fmt.allocPrint(allocator, "\xe2\x96\x81{s}", .{bubble.source_text});
-    try pieces.append(allocator, .{ .text = src_piece, .score = -0.1, .kind = c.tok_piece_normal });
+    try pieces.append(allocator, .{ .text = src_piece, .score = -0.1, .kind = @backingInt(vocab_mod.PieceKind.normal) });
     const src_token_id: u32 = @intCast(pieces.items.len - 1);
 
     // Tokenize reference English into SentencePiece whitespace-prefixed word pieces + trailing punctuation.
@@ -410,7 +403,7 @@ pub fn buildNmtCase(
             try tgt_ids.append(allocator, idx);
         } else {
             const new_id: u32 = @intCast(pieces.items.len);
-            try pieces.append(allocator, .{ .text = piece_str, .score = -0.5, .kind = c.tok_piece_normal });
+            try pieces.append(allocator, .{ .text = piece_str, .score = -0.5, .kind = @backingInt(vocab_mod.PieceKind.normal) });
             try tgt_ids.append(allocator, new_id);
         }
     }
@@ -433,7 +426,7 @@ pub fn buildNmtCase(
             alt_tok_id = idx;
         } else {
             alt_tok_id = @intCast(pieces.items.len);
-            try pieces.append(allocator, .{ .text = alt_str, .score = -0.6, .kind = c.tok_piece_normal });
+            try pieces.append(allocator, .{ .text = alt_str, .score = -0.6, .kind = @backingInt(vocab_mod.PieceKind.normal) });
             alt_owned = false;
         }
     }
@@ -521,10 +514,10 @@ pub fn buildNmtCase(
     // Serialize TMNT container (slots: 8 global + 16 enc + 26 dec = 50 slots).
     const slots_count: usize = 8 + 16 + 26;
     var specs: [slots_count]TensorSpec = @splat(.{});
-    specs[0] = .{ .dtype = c.marian_dtype_i8, .rows = @intCast(vocab_size), .cols = tmnt_d_model, .scale = 0.05, .i8_vals = embed_w_i8 };
-    specs[1] = .{ .dtype = c.marian_dtype_f32, .rows = tmnt_max_seq, .cols = tmnt_d_model, .f32_vals = pos_f32 };
-    specs[2] = .{ .dtype = c.marian_dtype_i8, .rows = @intCast(vocab_size), .cols = tmnt_d_model, .scale = lm_scale, .i8_vals = lm_w_i8 };
-    specs[3] = .{ .dtype = c.marian_dtype_f32, .rows = @intCast(vocab_size), .cols = 1, .f32_vals = lm_b_f32 };
+    specs[0] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = @intCast(vocab_size), .cols = tmnt_d_model, .scale = 0.05, .i8_vals = embed_w_i8 };
+    specs[1] = .{ .dtype = @backingInt(marian_cont.DType.f32), .rows = tmnt_max_seq, .cols = tmnt_d_model, .f32_vals = pos_f32 };
+    specs[2] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = @intCast(vocab_size), .cols = tmnt_d_model, .scale = lm_scale, .i8_vals = lm_w_i8 };
+    specs[3] = .{ .dtype = @backingInt(marian_cont.DType.f32), .rows = @intCast(vocab_size), .cols = 1, .f32_vals = lm_b_f32 };
 
     const zero_mat_i8: [tmnt_d_model * tmnt_d_model]i8 = @splat(0);
     const one_ln: [tmnt_d_model]f32 = @splat(1.0);
@@ -532,12 +525,12 @@ pub fn buildNmtCase(
 
     // Encoder layer slots 8..23 (all zero projections, identity LayerNorm).
     for (0..4) |p| {
-        specs[8 + p * 2] = .{ .dtype = c.marian_dtype_i8, .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
+        specs[8 + p * 2] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
     }
-    specs[16] = .{ .dtype = c.marian_dtype_f32, .rows = tmnt_d_model, .cols = 1, .f32_vals = &one_ln };
-    specs[17] = .{ .dtype = c.marian_dtype_f32, .rows = tmnt_d_model, .cols = 1, .f32_vals = &zero_ln };
-    specs[18] = .{ .dtype = c.marian_dtype_i8, .rows = tmnt_d_ff, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
-    specs[20] = .{ .dtype = c.marian_dtype_i8, .rows = tmnt_d_model, .cols = tmnt_d_ff, .scale = 0.02, .i8_vals = &zero_mat_i8 };
+    specs[16] = .{ .dtype = @backingInt(marian_cont.DType.f32), .rows = tmnt_d_model, .cols = 1, .f32_vals = &one_ln };
+    specs[17] = .{ .dtype = @backingInt(marian_cont.DType.f32), .rows = tmnt_d_model, .cols = 1, .f32_vals = &zero_ln };
+    specs[18] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_ff, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
+    specs[20] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_ff, .scale = 0.02, .i8_vals = &zero_mat_i8 };
     specs[22] = specs[16];
     specs[23] = specs[17];
 
@@ -545,7 +538,7 @@ pub fn buildNmtCase(
     for (0..2) |blk| {
         const b = 24 + blk * 10;
         for (0..4) |p| {
-            specs[b + p * 2] = .{ .dtype = c.marian_dtype_i8, .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
+            specs[b + p * 2] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
         }
         specs[b + 8] = specs[16];
         specs[b + 9] = specs[17];
@@ -555,12 +548,12 @@ pub fn buildNmtCase(
     specs[48] = specs[16];
     specs[49] = specs[17];
 
-    const weights_at = ((c.marian_header_bytes + slots_count * c.marian_tensor_desc_bytes) + 3) & ~@as(usize, 3);
+    const weights_at = ((marian_cont.header_bytes + slots_count * marian_cont.tensor_desc_bytes) + 3) & ~@as(usize, 3);
     var total_bytes: usize = weights_at;
     for (specs) |sp| {
-        if (sp.dtype == c.marian_dtype_none) continue;
+        if (sp.dtype == @backingInt(marian_cont.DType.none)) continue;
         total_bytes = (total_bytes + 3) & ~@as(usize, 3);
-        const elem_bytes: usize = if (sp.dtype == c.marian_dtype_i8) 1 else 4;
+        const elem_bytes: usize = if (sp.dtype == @backingInt(marian_cont.DType.i8)) 1 else 4;
         total_bytes += @as(usize, sp.rows) * sp.cols * elem_bytes;
     }
     total_bytes = (total_bytes + 3) & ~@as(usize, 3);
@@ -571,16 +564,16 @@ pub fn buildNmtCase(
 
     var cursor: usize = weights_at;
     for (specs, 0..) |sp, s| {
-        const doff = c.marian_header_bytes + s * c.marian_tensor_desc_bytes;
-        if (sp.dtype == c.marian_dtype_none) {
+        const doff = marian_cont.header_bytes + s * marian_cont.tensor_desc_bytes;
+        if (sp.dtype == @backingInt(marian_cont.DType.none)) {
             writeF32(tmnt_buf, doff + 16, 1.0);
             continue;
         }
         cursor = (cursor + 3) & ~@as(usize, 3);
         const elems = @as(usize, sp.rows) * sp.cols;
-        const elem_bytes: usize = if (sp.dtype == c.marian_dtype_i8) 1 else 4;
+        const elem_bytes: usize = if (sp.dtype == @backingInt(marian_cont.DType.i8)) 1 else 4;
         const nbytes: u32 = @intCast(elems * elem_bytes);
-        if (sp.dtype == c.marian_dtype_i8) {
+        if (sp.dtype == @backingInt(marian_cont.DType.i8)) {
             const dst = tmnt_buf[cursor..][0..elems];
             for (dst, sp.i8_vals) |*d, iv| d.* = @bitCast(iv);
         } else {
@@ -596,10 +589,10 @@ pub fn buildNmtCase(
         cursor += nbytes;
     }
 
-    const dir_end = c.marian_header_bytes + slots_count * c.marian_tensor_desc_bytes;
-    writeU32(tmnt_buf, 0, c.marian_magic);
-    writeU16(tmnt_buf, 4, c.marian_version);
-    writeU16(tmnt_buf, 6, c.marian_flag_pre_norm);
+    const dir_end = marian_cont.header_bytes + slots_count * marian_cont.tensor_desc_bytes;
+    writeU32(tmnt_buf, 0, marian_cont.magic);
+    writeU16(tmnt_buf, 4, marian_cont.version);
+    writeU16(tmnt_buf, 6, marian_cont.flag_pre_norm);
     writeU32(tmnt_buf, 8, @intCast(total_bytes));
     tmnt_buf[20] = nmtModelForLang(lang);
     tmnt_buf[21] = 2;

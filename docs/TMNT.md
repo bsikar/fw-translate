@@ -4,7 +4,7 @@
 **Version:** `1` &nbsp;|&nbsp;
 **Endianness:** Little-endian &nbsp;|&nbsp;
 **Producer:** `tools/marian_conv` &nbsp;|&nbsp;
-**Consumer:** `libs/core/fw_translate` (`marian_container.zig`, `vocab.zig`, `marian.zig`, `marian_batch.zig`)
+**Consumer:** `fw_translate` (`src/marian_container.zig`, `src/vocab.zig`, `src/marian.zig`, `src/marian_batch.zig`)
 
 `TMNT`, `TVOC`, and `TSLT` are the three read-only binary containers that move Mozilla Bergamot
 (Firefox Translations) neural machine translation models, SentencePiece vocabularies, and lexical
@@ -33,7 +33,7 @@ containers:
   `scale = 1.0 / quantMult`, `float32` vectors and optional sinusoidal position matrix) plus an
   optional embedded copy of `TSLT` at the tail of the payload.
 
-On target (`libs/core/fw_translate`), `fw_translate_tok_open()` and `fw_translate_marian_open()`
+On target (`fw_translate`), `tokenizer.TvocView.open()` and `marian.TmntView.open()`
 borrow caller-provided flash/XIP pointers directly with zero heap allocation. No descriptor table
 resorting, quantization scaling discovery, or protobuf decoding runs on target.
 
@@ -80,8 +80,8 @@ in Python and `std.hash.Crc32` in Zig):
      tensor payloads, alignment padding inside the payload region, and the optional embedded `TSLT`).
   2. With `payload_crc32` already stamped at `0x10` and `meta_crc32` (`0x0C`) zeroed, `meta_crc32`
      is computed over `[0 .. 84 + tensor_count * 24)`.
-  This lets fast startup paths call `fw_translate_marian_open(..., k_ra8_translate_marian_open_meta_only)`
-  in microseconds on XIP flash, or enable `k_ra8_translate_marian_open_verify_payload` to audit the
+  This lets fast startup paths call `marian.TmntView.open(bytes, 0)`
+  in microseconds on XIP flash, or pass `marian_container.open_verify_payload` to audit the
   full weight + shortlist image.
 
 ---
@@ -195,7 +195,7 @@ All 2D weight matrices are stored **already transposed in `[out, in]` row-major 
 Each 12-byte piece record at `piece_table_off + id * 12` holds `<text_off:u32, text_len:u16, kind:u8, reserved:u8, score:f32>`.
 `TVOC` `kind` values map from SentencePiece `ModelProto::SentencePiece::Type` as:
 `0=normal (SPM 1)`, `1=unknown (SPM 2)`, `2=control (SPM 3)`, `3=user_defined (SPM 4)`, `4=byte (SPM 6)`, `5=unused (SPM 5)`.
-The sorted index table at `sorted_index_off` holds `vocab_size` `u32` token IDs sorted strictly in ascending `(utf8_bytes, token_id)` order so `libs/core/fw_translate` binary-searches UTF-8 spans in `O(log V)` without extra RAM.
+The sorted index table at `sorted_index_off` holds `vocab_size` `u32` token IDs sorted strictly in ascending `(utf8_bytes, token_id)` order so `fw_translate` binary-searches UTF-8 spans in `O(log V)` without extra RAM.
 
 ---
 
@@ -224,7 +224,7 @@ Total `TSLT` length is strictly `16 + (vocab_size + 1 + total_entries) * 4` byte
 3. Expected slot count matching `num_enc_layers`, `num_dec_layers`, and `flag_decoder_ssru`.
 4. `TSLT` `first_k <= vocab_size`, monotonic `row_offsets`, and all `target_ids < vocab_size`.
 5. `TVOC` valid UTF-8 on all non-unused pieces, uppercase `<0xHH>` syntax on `byte` pieces, `unk_id` piece kind `unknown`, and strict ascending `(utf8, id)` order on `sorted_index`.
-6. CRC-32 match (`TVOC` unconditionally; `TMNT` `meta_crc32` always, `payload_crc32` when `k_ra8_translate_marian_open_verify_payload` is set).
+6. CRC-32 match (`TVOC` unconditionally; `TMNT` `meta_crc32` always, `payload_crc32` when `open_verify_payload` is set).
 
 ---
 

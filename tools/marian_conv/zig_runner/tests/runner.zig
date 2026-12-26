@@ -186,7 +186,7 @@ fn buildTinySsruTmnt(allocator: std.mem.Allocator) ![]u8 {
 
     @memcpy(out[0..4], "TMNT");
     writeU16(out, 4, 1);
-    writeU16(out, 6, runner.c.marian_flag_decoder_ssru | runner.c.marian_flag_zero_bos);
+    writeU16(out, 6, runner.marian_cont.flag_decoder_ssru | runner.marian_cont.flag_zero_bos);
     writeU32(out, 8, @intCast(total));
     out[20] = 1; // Korean NMT model ID
     out[21] = 1;

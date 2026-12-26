@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Host CLI runner executing `TMNT`/`TVOC`/`TSLT` translation containers
-//! via `fw_translate` C23 ABI for converter golden parity verification.
+//! via `fw_translate` for converter golden parity verification.
 
 const std = @import("std");
 
@@ -10,17 +10,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const translate_lib = b.dependency("fw_translate", .{
-        .target = target,
-        .optimize = optimize,
-    }).artifact("fw_translate");
+    const translate_mod = b.dependency("fw_translate", .{}).module("fw_translate");
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    exe_mod.linkLibrary(translate_lib);
+    exe_mod.addImport("fw_translate", translate_mod);
 
     const executable = b.addExecutable(.{
         .name = "marian_zig_runner",
@@ -42,7 +39,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    runner_mod.linkLibrary(translate_lib);
+    runner_mod.addImport("fw_translate", translate_mod);
 
     const test_mod = b.createModule(.{
         .root_source_file = b.path("tests/runner.zig"),
@@ -51,7 +48,6 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("tool_options", test_options);
     test_mod.addImport("runner", runner_mod);
-    test_mod.linkLibrary(translate_lib);
 
     const runner_tests = b.addTest(.{ .root_module = test_mod });
     const test_step = b.step("test", "Run marian_zig_runner unit and CLI tests");

@@ -3,12 +3,12 @@
 //!
 //! Batched Marian NMT execution kernels: encoder cross-KV setup, `TSLT` CSR
 //! shortlist extraction, weight-shared decoder step, shortlist/full LM head
-//! scoring, and greedy or zero-copy beam progression (`RA8FW-674`).
+//! scoring, and greedy or zero-copy beam progression.
 
 const std = @import("std");
-const ops = @import("marian_ops");
-const cont = @import("marian_container");
-const bp = @import("marian_batch_plan");
+const ops = @import("marian_ops.zig");
+const cont = @import("marian_container.zig");
+const bp = @import("marian_batch_plan.zig");
 
 pub const Error = bp.Error;
 pub const TmntView = cont.TmntView;
@@ -663,10 +663,10 @@ fn attendTracedSelf(
         var step: usize = 0;
         while (step < kv_len) : (step += 1) {
             const g_step = lr.slot * plan.beam_k + @as(usize, trace[step]);
-            const k_off = g_step * plan.self_lane_elems + dl * plan.max_tgt * d + step * d + hoff;
-            const k_h = mem.self_k[k_off .. k_off + head_dim];
+            const key_off = g_step * plan.self_lane_elems + dl * plan.max_tgt * d + step * d + hoff;
+            const key_head = mem.self_k[key_off .. key_off + head_dim];
             var dot: f32 = 0.0;
-            for (q_h, k_h) |qv, kv| dot += qv * kv;
+            for (q_h, key_head) |qv, kv| dot += qv * kv;
             mem.attn_scores[step] = dot * inv_sqrt_hd;
         }
         ops.softmaxInPlace(mem.attn_scores[0..kv_len]);
@@ -685,7 +685,7 @@ fn attendTracedSelf(
 
 fn attendSeq(
     q_vec: []const f32,
-    k_seq: []const f32,
+    key_seq: []const f32,
     v_seq: []const f32,
     kv_len: usize,
     n_heads: usize,
@@ -701,9 +701,9 @@ fn attendSeq(
         const q_h = q_vec[hoff .. hoff + head_dim];
         var t: usize = 0;
         while (t < kv_len) : (t += 1) {
-            const k_h = k_seq[t * d_model + hoff ..][0..head_dim];
+            const key_head = key_seq[t * d_model + hoff ..][0..head_dim];
             var dot: f32 = 0.0;
-            for (q_h, k_h) |qv, kv| dot += qv * kv;
+            for (q_h, key_head) |qv, kv| dot += qv * kv;
             scores[t] = dot * inv_sqrt_hd;
         }
         ops.softmaxInPlace(scores[0..kv_len]);

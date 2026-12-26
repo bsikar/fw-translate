@@ -45,7 +45,7 @@ class RemoteAsset:
 
 @dataclass(frozen=True)
 class PreprocessSpec:
-    """Image geometry, orientation, and normalization parameters matching RA8 C ABI."""
+    """Image geometry, orientation, and normalization parameters matching fw_translate."""
 
     width: int
     height: int

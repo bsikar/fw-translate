@@ -1,19 +1,18 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! End-to-end Zig tests for `chapter_job`, `chapter_checkpoint`, and C ABI
-//! `chapter_job_abi`: golden chapter TRN1 + host surface overlay fitting,
+//! End-to-end Zig tests for `chapter_job` and `chapter_checkpoint`:
+//! golden chapter TRN1 + host surface overlay fitting,
 //! simulated mid-chapter reset/resume byte equivalence, priority/coalescing,
 //! yield-to-reader/display, charge vs low-battery pausing, and cancel cleanup.
 
 const std = @import("std");
-const err_mod = @import("err");
-const job = @import("chapter_job");
-const job_abi = @import("chapter_job_abi");
-const ckpt = @import("chapter_checkpoint");
-const glossary = @import("glossary");
-const overlay = @import("overlay");
-const sidecar = @import("sidecar");
+const fw_translate = @import("fw_translate");
+const job = fw_translate.chapter_job;
+const ckpt = fw_translate.chapter_checkpoint;
+const glossary = fw_translate.glossary;
+const overlay = fw_translate.overlay;
+const sidecar = fw_translate.sidecar;
 const gfx = @import("test_surface.zig");
 
 const MockCtx = struct {
@@ -56,12 +55,12 @@ fn mockOcrPage(
     out_text: [*]u8,
     text_cap: usize,
     out_text_len: *usize,
-) callconv(.c) u16 {
+) job.Error!void {
     _ = chapter;
     _ = max_bubbles_in;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
     if (ctx.fail_on_ocr_page) |bad_p| {
-        if (page_index == bad_p) return err_mod.k_ra8_err_invalid_state;
+        if (page_index == bad_p) return job.Error.InvalidState;
     }
     if (page_index < ctx.ocr_calls.len) ctx.ocr_calls[page_index] += 1;
 
@@ -128,7 +127,6 @@ fn mockOcrPage(
         },
     }
     out_text_len.* = cur;
-    return err_mod.k_ra8_ok;
 }
 
 fn mockTranslateTerm(
@@ -139,16 +137,15 @@ fn mockTranslateTerm(
     out_eng: [*]u8,
     out_eng_cap: usize,
     out_eng_len: *usize,
-) callconv(.c) u16 {
+) job.Error!void {
     _ = source_lang;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
     ctx.term_calls += 1;
     const src = src_utf8[0..src_len];
     const eng = if (std.mem.eql(u8, src, ja_tanaka_stem)) "Tanaka" else "Ally";
-    if (eng.len > out_eng_cap) return err_mod.k_ra8_err_invalid_size;
+    if (eng.len > out_eng_cap) return job.Error.InvalidSize;
     @memcpy(out_eng[0..eng.len], eng);
     out_eng_len.* = eng.len;
-    return err_mod.k_ra8_ok;
 }
 
 fn mockTranslateBatch(
@@ -161,7 +158,7 @@ fn mockTranslateBatch(
     out_eng_buf: [*]u8,
     out_eng_cap: usize,
     out_eng_spans: [*]job.Span,
-) callconv(.c) u16 {
+) job.Error!void {
     _ = nmt_model;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
     ctx.batch_calls += 1;
@@ -183,30 +180,28 @@ fn mockTranslateBatch(
         } else blk: {
             break :blk "Run now!";
         };
-        if (cursor + translated.len > dst.len) return err_mod.k_ra8_err_invalid_size;
+        if (cursor + translated.len > dst.len) return job.Error.InvalidSize;
         @memcpy(dst[cursor..][0..translated.len], translated);
         out_eng_spans[i] = .{ .off = @intCast(cursor), .len = @intCast(translated.len) };
         cursor += translated.len;
     }
-    return err_mod.k_ra8_ok;
 }
 
 fn mockSaveCheckpoint(
     user: ?*anyopaque,
     ckpt_bytes: [*]const u8,
     ckpt_len: usize,
-) callconv(.c) u16 {
+) job.Error!void {
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
     if (ckpt_len == 0) {
         ctx.ckpt_len = 0;
         ctx.ckpt_cleared = true;
-        return err_mod.k_ra8_ok;
+        return;
     }
-    if (ckpt_len > ctx.ckpt_buf.len) return err_mod.k_ra8_err_invalid_size;
+    if (ckpt_len > ctx.ckpt_buf.len) return job.Error.InvalidSize;
     @memcpy(ctx.ckpt_buf[0..ckpt_len], ckpt_bytes[0..ckpt_len]);
     ctx.ckpt_len = ckpt_len;
     ctx.ckpt_cleared = false;
-    return err_mod.k_ra8_ok;
 }
 
 fn mockCommitChapter(
@@ -216,15 +211,14 @@ fn mockCommitChapter(
     trn1_len: usize,
     tgl1_bytes: [*]const u8,
     tgl1_len: usize,
-) callconv(.c) u16 {
+) job.Error!void {
     _ = chapter;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
-    if (trn1_len > ctx.trn1_buf.len or tgl1_len > ctx.tgl1_buf.len) return err_mod.k_ra8_err_invalid_size;
+    if (trn1_len > ctx.trn1_buf.len or tgl1_len > ctx.tgl1_buf.len) return job.Error.InvalidSize;
     @memcpy(ctx.trn1_buf[0..trn1_len], trn1_bytes[0..trn1_len]);
     ctx.trn1_len = trn1_len;
     if (tgl1_len > 0) @memcpy(ctx.tgl1_buf[0..tgl1_len], tgl1_bytes[0..tgl1_len]);
     ctx.tgl1_len = tgl1_len;
-    return err_mod.k_ra8_ok;
 }
 
 fn testChapterSpec(title_id: u32, order: u32, unread: u8, pages: u16) job.ChapterSpec {
@@ -281,7 +275,7 @@ test "golden chapter end-to-end translates, builds glossary, fits overlay, and r
     var st: job.Status = .{};
     var steps: usize = 0;
     while (steps < 16) : (steps += 1) {
-        try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &env, &hooks, &st));
+        try job.step(work, &env, &hooks, &st);
         if (st.state == @backingInt(job.State.completed)) break;
     }
     try std.testing.expectEqual(@backingInt(job.State.completed), st.state);
@@ -342,7 +336,7 @@ test "mid-chapter reset-resume across OCR, glossary, and translate stages matche
     try job.enqueue(work, &ch);
     var st: job.Status = .{};
     while (true) {
-        try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &env, &golden_hooks, &st));
+        try job.step(work, &env, &golden_hooks, &st);
         for (target_stages, 0..) |ts, idx| {
             if (st.pages_ocr_done == ts.ocr and st.pages_translated_done == ts.tr and st.stage == ts.st and saved_lens[idx] == 0) {
                 @memcpy(saved_ckpts[idx][0..golden_ctx.ckpt_len], golden_ctx.ckpt_buf[0..golden_ctx.ckpt_len]);
@@ -375,7 +369,7 @@ test "mid-chapter reset-resume across OCR, glossary, and translate stages matche
         var rst: job.Status = .{};
         var guard: usize = 0;
         while (guard < 16) : (guard += 1) {
-            try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work2, &env, &res_hooks, &rst));
+            try job.step(work2, &env, &res_hooks, &rst);
             if (rst.state == @backingInt(job.State.completed)) break;
         }
         try std.testing.expectEqual(@backingInt(job.State.completed), rst.state);
@@ -428,7 +422,7 @@ test "queue selects unread chapters in order without preempting active chapter, 
     try std.testing.expectEqual(@as(u16, 3), st.queued_count);
 
     // First step activates unread lowest order (chapter 2).
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &env, &hooks, &st));
+    try job.step(work, &env, &hooks, &st);
     try std.testing.expectEqual(@as(u32, 2), st.active_chapter_order);
     try std.testing.expectEqual(job.ChapterState.translating, try job.queryChapter(work, 10, 2));
     try std.testing.expectEqual(job.ChapterState.queued, try job.queryChapter(work, 10, 4));
@@ -442,7 +436,7 @@ test "queue selects unread chapters in order without preempting active chapter, 
     var last_order: u32 = st.active_chapter_order;
     var guard: usize = 0;
     while (guard < 40) : (guard += 1) {
-        try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &env, &hooks, &st));
+        try job.step(work, &env, &hooks, &st);
         if (st.state == @backingInt(job.State.completed)) {
             order_log[done_n] = last_order;
             done_n += 1;
@@ -484,40 +478,39 @@ test "yields to reader/display, pauses below battery threshold on battery, and r
 
     var st: job.Status = .{};
     // Advance page 0 OCR.
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &.{ .battery_pct = 50 }, &hooks, &st));
+    try job.step(work, &.{ .battery_pct = 50 }, &hooks, &st);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
 
     // Reader active -> yields without invoking OCR.
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &.{ .battery_pct = 50, .reader_active = 1 }, &hooks, &st));
+    try job.step(work, &.{ .battery_pct = 50, .reader_active = 1 }, &hooks, &st);
     try std.testing.expectEqual(@backingInt(job.State.yielded), st.state);
     try std.testing.expectEqual(@backingInt(job.PauseReason.reader_active), st.pause_reason);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
     try std.testing.expectEqual(job.ChapterState.paused, try job.queryChapter(work, 3, 1));
 
     // Display busy -> yields cleanly.
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &.{ .battery_pct = 50, .display_busy = 1 }, &hooks, &st));
+    try job.step(work, &.{ .battery_pct = 50, .display_busy = 1 }, &hooks, &st);
     try std.testing.expectEqual(@backingInt(job.State.yielded), st.state);
     try std.testing.expectEqual(@backingInt(job.PauseReason.display_busy), st.pause_reason);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
 
     // Low battery on battery power -> paused_battery, held by hysteresis at 28%.
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &.{ .battery_pct = 24, .charging = 0 }, &hooks, &st));
+    try job.step(work, &.{ .battery_pct = 24, .charging = 0 }, &hooks, &st);
     try std.testing.expectEqual(@backingInt(job.State.paused_battery), st.state);
     try std.testing.expectEqual(@backingInt(job.PauseReason.low_battery), st.pause_reason);
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &.{ .battery_pct = 28, .charging = 0 }, &hooks, &st));
+    try job.step(work, &.{ .battery_pct = 28, .charging = 0 }, &hooks, &st);
     try std.testing.expectEqual(@backingInt(job.State.paused_battery), st.state);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
 
     // Charging runs freely regardless of low battery percentage.
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job.step(work, &.{ .battery_pct = 12, .charging = 1 }, &hooks, &st));
+    try job.step(work, &.{ .battery_pct = 12, .charging = 1 }, &hooks, &st);
     try std.testing.expectEqual(@backingInt(job.State.running), st.state);
     try std.testing.expectEqual(@as(u16, 2), st.pages_ocr_done);
 }
 
-test "C ABI job exports handle unaligned buffer, cancel cleanup, and null guards" {
-    var work_bytes: usize = 0;
-    try std.testing.expectEqual(err_mod.k_ra8_err_null_ptr, job_abi.fw_translate_job_work_bytes(null));
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_work_bytes(&work_bytes));
+test "chapter_job handles unaligned workspace buffer and cancel cleanup" {
+    const work_bytes = job.requiredWorkBytes();
+    try std.testing.expect(work_bytes > 0);
 
     // Allocate + 1 byte to verify unaligned caller slices never trap or fail.
     const raw = try std.testing.allocator.alloc(u8, work_bytes + 1);
@@ -529,7 +522,7 @@ test "C ABI job exports handle unaligned buffer, cancel cleanup, and null guards
     const paint = runSurfaceOverlayPaint(&surf);
 
     var ctx = MockCtx{};
-    const hooks = job_abi.JobHooks{
+    const hooks = job.Hooks{
         .user = &ctx,
         .paint = &paint,
         .ocr_page = mockOcrPage,
@@ -538,28 +531,25 @@ test "C ABI job exports handle unaligned buffer, cancel cleanup, and null guards
         .commit_chapter = mockCommitChapter,
     };
 
-    const pol = job_abi.JobPolicy{};
-    try std.testing.expectEqual(err_mod.k_ra8_err_null_ptr, job_abi.fw_translate_job_init(null, work.len, &pol));
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_init(work.ptr, work.len, &pol));
+    const pol = job.Policy{};
+    try job.init(work, &pol);
 
     const ch1 = testChapterSpec(77, 1, 1, 2);
     const ch2 = testChapterSpec(77, 2, 1, 1);
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_enqueue(work.ptr, work.len, &ch1));
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_enqueue(work.ptr, work.len, &ch2));
+    try job.enqueue(work, &ch1);
+    try job.enqueue(work, &ch2);
 
-    var st: job_abi.JobStatus = .{};
-    const env = job_abi.JobEnv{ .battery_pct = 90 };
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_step(work.ptr, work.len, &env, &hooks, &st));
+    var st: job.Status = .{};
+    const env = job.EnvState{ .battery_pct = 90 };
+    try job.step(work, &env, &hooks, &st);
     try std.testing.expect(ctx.ckpt_len > 0);
 
-    var qstate: u8 = 0;
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_query_chapter(work.ptr, work.len, 77, 1, &qstate));
-    try std.testing.expectEqual(@backingInt(job.ChapterState.translating), qstate);
+    try std.testing.expectEqual(job.ChapterState.translating, try job.queryChapter(work, 77, 1));
 
     // Cancel clears active NV checkpoint cleanly and drops active chapter.
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_cancel(work.ptr, work.len, 77, 1, &hooks));
+    try job.cancel(work, 77, 1, &hooks);
     try std.testing.expect(ctx.ckpt_cleared);
-    try std.testing.expectEqual(err_mod.k_ra8_ok, job_abi.fw_translate_job_status(work.ptr, work.len, &st));
+    try job.getStatus(work, &st);
     try std.testing.expectEqual(@as(u8, 0), st.has_active);
     try std.testing.expectEqual(@as(u16, 1), st.queued_count);
 }

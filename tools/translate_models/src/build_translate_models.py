@@ -551,7 +551,7 @@ def _build_one_model(
         raise RuntimeError(msg)
 
     blob_bytes, distill_rep = vela_gen.distill_blob(vela_tflite)
-    npub_path = build_dir / f"ra8_translate_{spec.name}.npub"
+    npub_path = build_dir / f"fw_translate_{spec.name}.npub"
     npub_path.write_bytes(blob_bytes)
 
     goldens_dir = gen_dir / "goldens"
@@ -645,7 +645,7 @@ def check_committed_artifacts(gen_dir: Path) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for building or verifying offline translation models."""
-    parser = argparse.ArgumentParser(description="Build/verify RA8 translation NPU models.")
+    parser = argparse.ArgumentParser(description="Build/verify fw_translate NPU models.")
     parser.add_argument(
         "--build",
         nargs="*",

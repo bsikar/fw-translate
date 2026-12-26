@@ -6,8 +6,8 @@
 //! reading-order permutations, line breaks, and UTF-8 spans before publishing.
 
 const std = @import("std");
-const crc32 = @import("crc32");
-const err_mod = @import("err");
+const crc32 = @import("crc32.zig");
+const err_mod = @import("err.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -21,14 +21,14 @@ pub const max_confidence_bps: u16 = 10000;
 pub const chapter_hash_bytes: usize = 32;
 pub const bflag_glossary: u8 = 1 << 0;
 
-/// Translation source script / language identifier (`fw_translate_lang_t`).
+/// Translation source script / language identifier.
 pub const Language = enum(u8) {
     unknown = 0,
     korean = 1,
     japanese = 2,
     chinese = 3,
 
-    /// Decode a raw ABI byte safely without panicking on unknown discriminants.
+    /// Decode a raw wire byte safely without panicking on unknown discriminants.
     pub fn fromRaw(raw: u8) ?Language {
         return switch (raw) {
             0 => .unknown,
@@ -40,14 +40,14 @@ pub const Language = enum(u8) {
     }
 };
 
-/// Speech or narration bubble contour shape (`fw_translate_shape_t`).
+/// Speech or narration bubble contour shape.
 pub const Shape = enum(u8) {
     rect = 0,
     ellipse = 1,
     rounded_rect = 2,
     cloud = 3,
 
-    /// Decode a raw ABI byte safely without panicking on unknown discriminants.
+    /// Decode a raw wire byte safely without panicking on unknown discriminants.
     pub fn fromRaw(raw: u8) ?Shape {
         return switch (raw) {
             0 => .rect,
@@ -59,13 +59,13 @@ pub const Shape = enum(u8) {
     }
 };
 
-/// Source OCR text orientation (`fw_translate_orientation_t`).
+/// Source OCR text orientation.
 pub const TextOrientation = enum(u8) {
     horizontal = 0,
     vertical_rl = 1,
     vertical_lr = 2,
 
-    /// Decode a raw ABI byte safely without panicking on unknown discriminants.
+    /// Decode a raw wire byte safely without panicking on unknown discriminants.
     pub fn fromRaw(raw: u8) ?TextOrientation {
         return switch (raw) {
             0 => .horizontal,
@@ -76,8 +76,8 @@ pub const TextOrientation = enum(u8) {
     }
 };
 
-/// Cache invalidation key (`fw_translate_sidecar_key_t`).
-pub const SidecarKey = extern struct {
+/// Cache invalidation key.
+pub const SidecarKey = struct {
     chapter_hash: [chapter_hash_bytes]u8 = @splat(0),
     detector_model_version: u32 = 0,
     ocr_model_version: u32 = 0,
@@ -87,8 +87,8 @@ pub const SidecarKey = extern struct {
     reserved: [3]u8 = .{ 0, 0, 0 },
 };
 
-/// Validated `TRN1` header view (`fw_translate_sidecar_header_t`).
-pub const SidecarHeader = extern struct {
+/// Validated `TRN1` header view.
+pub const SidecarHeader = struct {
     total_bytes: u32,
     file_crc32: u32,
     key: SidecarKey,
@@ -99,8 +99,8 @@ pub const SidecarHeader = extern struct {
     text_pool_bytes: u32,
 };
 
-/// Per-page descriptor (`fw_translate_sidecar_page_t`).
-pub const PageEntry = extern struct {
+/// Per-page descriptor.
+pub const PageEntry = struct {
     page_index: u16,
     bubble_count: u16,
     first_bubble: u32,
@@ -108,8 +108,8 @@ pub const PageEntry = extern struct {
     page_height: u16,
 };
 
-/// Per-bubble metadata record (`fw_translate_sidecar_bubble_t`).
-pub const BubbleRecord = extern struct {
+/// Per-bubble metadata record.
+pub const BubbleRecord = struct {
     x: u16,
     y: u16,
     w: u16,
@@ -1006,29 +1006,29 @@ test "cache invalidation key detects hash, model versions, glossary, and languag
     const written = try test_sut.writeSidecar(&key, &.{}, &.{}, &.{}, "", &buf);
     const view = try test_sut.SidecarView.open(buf[0..written]);
 
-    var k_hash = key;
-    k_hash.chapter_hash[0] ^= 0xFF;
-    try std.testing.expect(!try view.matchesKey(&k_hash));
+    var key_hash = key;
+    key_hash.chapter_hash[0] ^= 0xFF;
+    try std.testing.expect(!try view.matchesKey(&key_hash));
 
-    var k_det = key;
-    k_det.detector_model_version += 1;
-    try std.testing.expect(!try view.matchesKey(&k_det));
+    var key_det = key;
+    key_det.detector_model_version += 1;
+    try std.testing.expect(!try view.matchesKey(&key_det));
 
-    var k_ocr = key;
-    k_ocr.ocr_model_version += 1;
-    try std.testing.expect(!try view.matchesKey(&k_ocr));
+    var key_ocr = key;
+    key_ocr.ocr_model_version += 1;
+    try std.testing.expect(!try view.matchesKey(&key_ocr));
 
-    var k_nmt = key;
-    k_nmt.nmt_model_version += 1;
-    try std.testing.expect(!try view.matchesKey(&k_nmt));
+    var key_nmt = key;
+    key_nmt.nmt_model_version += 1;
+    try std.testing.expect(!try view.matchesKey(&key_nmt));
 
-    var k_gloss = key;
-    k_gloss.glossary_revision += 1;
-    try std.testing.expect(!try view.matchesKey(&k_gloss));
+    var key_gloss = key;
+    key_gloss.glossary_revision += 1;
+    try std.testing.expect(!try view.matchesKey(&key_gloss));
 
-    var k_lang = key;
-    k_lang.source_lang = @backingInt(test_sut.Language.korean);
-    try std.testing.expect(!try view.matchesKey(&k_lang));
+    var key_lang = key;
+    key_lang.source_lang = @backingInt(test_sut.Language.korean);
+    try std.testing.expect(!try view.matchesKey(&key_lang));
 }
 
 test "reader rejects corrupt headers, CRC mismatch, UTF-8 boundary split, and bad tables" {

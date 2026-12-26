@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "license": "MIT",
-  "provenance": "Author-original synthetic manga and webtoon evaluation corpus (RA8FW-672); zero third-party or academic-only dataset content.",
+  "provenance": "Author-original synthetic manga and webtoon evaluation corpus; zero third-party or academic-only dataset content.",
   "languages": ["ja", "zh", "ko"],
   "pages": [
     {

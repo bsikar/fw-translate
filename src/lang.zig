@@ -5,8 +5,8 @@
 //! Unicode script range analysis over UTF-8 OCR text samples.
 
 const std = @import("std");
-const err_mod = @import("err");
-const sidecar = @import("sidecar");
+const err_mod = @import("err.zig");
+const sidecar = @import("sidecar.zig");
 
 pub const Error = err_mod.TranslateError;
 pub const Language = sidecar.Language;
@@ -35,16 +35,16 @@ pub const NmtModel = enum(u8) {
     zh_en = 3,
 };
 
-/// Codepoint counts by script bucket (`fw_translate_script_counts_t`).
-pub const ScriptCounts = extern struct {
+/// Codepoint counts by script bucket.
+pub const ScriptCounts = struct {
     hangul_count: u32 = 0,
     kana_count: u32 = 0,
     han_count: u32 = 0,
     other_count: u32 = 0,
 };
 
-/// Complete selection result (`fw_translate_lang_selection_t`).
-pub const Selection = extern struct {
+/// Complete selection result.
+pub const Selection = struct {
     language: u8 = 0,
     reason: u8 = 0,
     ocr_model: u8 = 0,

@@ -1,11 +1,11 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Deterministic binary pack builder (`TPAK` v1) for target `ra8_emulator` runs
+//! Deterministic binary pack builder (`TPAK` v1) for target emulator runs
 //! and extractor for `EMU_TRACE_BEGIN..EMU_TRACE_END` UART console captures.
 
 const std = @import("std");
-const c = @import("ra8_translate_c.zig");
+const fw = @import("fw_translate");
 const corpus = @import("corpus.zig");
 const fixtures = @import("fixtures.zig");
 
@@ -41,9 +41,9 @@ fn langCode(lang: []const u8) u8 {
 }
 
 fn ocrModelCode(lang: []const u8) u8 {
-    if (std.mem.eql(u8, lang, "ko")) return c.ocr_korean;
-    if (std.mem.eql(u8, lang, "ja")) return c.ocr_japanese;
-    return c.ocr_chinese;
+    if (std.mem.eql(u8, lang, "ko")) return @backingInt(fw.lang.OcrModel.korean);
+    if (std.mem.eql(u8, lang, "ja")) return @backingInt(fw.lang.OcrModel.japanese);
+    return @backingInt(fw.lang.OcrModel.chinese);
 }
 
 fn freeBuiltPages(allocator: std.mem.Allocator, built: []PageFixtures) void {
@@ -58,7 +58,7 @@ fn freeBuiltPages(allocator: std.mem.Allocator, built: []PageFixtures) void {
 }
 
 /// Build an aligned 4-byte `TPAK` v1 binary bundle holding quantized detector
-/// maps, `TCHR` charsets, `int8_t` CTC logits, `TVOC`, and `TMNT` containers for
+/// maps, `TCHR` charsets, `i8` CTC logits, `TVOC`, and `TMNT` containers for
 /// every page and bubble in `eval_corpus`.
 pub fn buildTpak(allocator: std.mem.Allocator, eval_corpus: corpus.Corpus) ![]u8 {
     if (eval_corpus.pages.len == 0) return error.EmptyCorpus;
@@ -143,9 +143,9 @@ pub fn buildTpak(allocator: std.mem.Allocator, eval_corpus: corpus.Corpus) ![]u8
         writeU16(out, poff + 42, page.det_map_height);
         out[poff + 44] = langCode(page.lang);
         out[poff + 45] = if (std.mem.eql(u8, page.layout, "manga_rtl"))
-            c.det_order_manga_rtl
+            @backingInt(fw.detector_post.ReadingOrder.manga_rtl)
         else
-            c.det_order_webtoon_ttb;
+            @backingInt(fw.detector_post.ReadingOrder.webtoon_ttb);
         out[poff + 46] = @bitCast(p.det.text_zp);
         writeU16(out, poff + 48, std.math.cast(u16, page.bubbles.len) orelse return error.TooManyBubbles);
         writeU32(out, poff + 52, std.math.cast(u32, det_off) orelse return error.Overflow);

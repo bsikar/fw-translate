@@ -6,8 +6,8 @@
 //! memory allocation; all DP/merge state resides inside caller scratch buffers.
 
 const std = @import("std");
-const vocab = @import("vocab");
-const err_mod = @import("err");
+const vocab = @import("vocab.zig");
+const err_mod = @import("err.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -37,12 +37,12 @@ pub const VocabConfig = vocab.VocabConfig;
 pub const requiredVocabBytes = vocab.requiredVocabBytes;
 pub const writeVocab = vocab.writeVocab;
 
-const k_metaspace = "\xe2\x96\x81"; // U+2581 LOWER ONE EIGHTH BLOCK.
-const k_unk_surface = " \xe2\x81\x87 "; // Canonical SentencePiece unk_surface.
-const k_utf8_replacement = "\xef\xbf\xbd"; // U+FFFD replacement character.
-const k_unk_penalty: f32 = 10.0;
-const k_no_prev: u32 = 0x7FFF_FFFF;
-const k_unk_tag_bit: u32 = 0x8000_0000;
+const metaspace = "\xe2\x96\x81"; // U+2581 LOWER ONE EIGHTH BLOCK.
+const unk_surface = " \xe2\x81\x87 "; // Canonical SentencePiece unk_surface.
+const utf8_replacement = "\xef\xbf\xbd"; // U+FFFD replacement character.
+const unk_penalty: f32 = 10.0;
+const no_prev: u32 = 0x7FFF_FFFF;
+const unk_tag_bit: u32 = 0x8000_0000;
 
 /// Zero-copy SentencePiece tokenizer handle backed by a validated `TVOC` buffer.
 pub const TvocView = struct {
@@ -181,15 +181,15 @@ pub const TvocView = struct {
         const trace_ends = try allocAlignedSlice(u32, dp_buf, &dp_cursor, seg.len);
 
         for (nodes) |*n| {
-            n.* = .{ .score = 0.0, .tok_id = 0, .prev_packed = k_no_prev };
+            n.* = .{ .score = 0.0, .tok_id = 0, .prev_packed = no_prev };
         }
         nodes[0].prev_packed = 0;
 
-        const unk_score = self.header.min_normal_score - k_unk_penalty;
+        const unk_score = self.header.min_normal_score - unk_penalty;
         var pos: usize = 0;
         while (pos < seg.len) {
             const first_len = std.unicode.utf8ByteSequenceLength(seg[pos]) catch return error.InvalidArg;
-            if ((nodes[pos].prev_packed & k_no_prev) == k_no_prev) {
+            if ((nodes[pos].prev_packed & no_prev) == no_prev) {
                 pos += first_len;
                 continue;
             }
@@ -220,7 +220,7 @@ pub const TvocView = struct {
                 if (self.container.pickKindScore(lo, exact_end, .normal)) |hit| {
                     if (depth == first_len) has_single_node = true;
                     const cand = nodes[pos].score + hit.score;
-                    if ((nodes[scan_end].prev_packed & k_no_prev) == k_no_prev or cand > nodes[scan_end].score) {
+                    if ((nodes[scan_end].prev_packed & no_prev) == no_prev or cand > nodes[scan_end].score) {
                         nodes[scan_end].score = cand;
                         nodes[scan_end].tok_id = hit.id;
                         nodes[scan_end].prev_packed = @intCast(pos);
@@ -231,10 +231,10 @@ pub const TvocView = struct {
             if (!has_single_node) {
                 const next_pos = pos + first_len;
                 const cand = nodes[pos].score + unk_score;
-                if ((nodes[next_pos].prev_packed & k_no_prev) == k_no_prev or cand > nodes[next_pos].score) {
+                if ((nodes[next_pos].prev_packed & no_prev) == no_prev or cand > nodes[next_pos].score) {
                     nodes[next_pos].score = cand;
                     nodes[next_pos].tok_id = self.header.unk_id;
-                    nodes[next_pos].prev_packed = @as(u32, @intCast(pos)) | k_unk_tag_bit;
+                    nodes[next_pos].prev_packed = @as(u32, @intCast(pos)) | unk_tag_bit;
                 }
             }
             pos += first_len;
@@ -243,7 +243,7 @@ pub const TvocView = struct {
         var trace_len: usize = 0;
         var cur: usize = seg.len;
         while (cur > 0) {
-            const prev_pos: usize = @intCast(nodes[cur].prev_packed & k_no_prev);
+            const prev_pos: usize = @intCast(nodes[cur].prev_packed & no_prev);
             if (prev_pos >= cur) return error.ValidationFailed;
             trace_ends[trace_len] = @intCast(cur);
             trace_len += 1;
@@ -255,8 +255,8 @@ pub const TvocView = struct {
             idx -= 1;
             const end_pos: usize = @intCast(trace_ends[idx]);
             const packed_prev = nodes[end_pos].prev_packed;
-            const start_pos: usize = @intCast(packed_prev & k_no_prev);
-            if ((packed_prev & k_unk_tag_bit) != 0) {
+            const start_pos: usize = @intCast(packed_prev & no_prev);
+            if ((packed_prev & unk_tag_bit) != 0) {
                 self.emitUnknownSpan(seg[start_pos..end_pos], staged_ids, out_count, last_was_unk);
             } else {
                 staged_ids[out_count.*] = nodes[end_pos].tok_id;
@@ -397,14 +397,14 @@ pub const TvocView = struct {
             switch (meta.kind) {
                 .control, .unused => i += 1,
                 .unknown => {
-                    appendSlice(out_opt, &out_len, k_unk_surface);
+                    appendSlice(out_opt, &out_len, unk_surface);
                     saw_content = true;
                     i += 1;
                 },
                 .normal, .user_defined => {
                     var slice = meta.text;
-                    if (!saw_content and strip_dummy and std.mem.startsWith(u8, slice, k_metaspace)) {
-                        slice = slice[k_metaspace.len..];
+                    if (!saw_content and strip_dummy and std.mem.startsWith(u8, slice, metaspace)) {
+                        slice = slice[metaspace.len..];
                     }
                     saw_content = true;
                     appendUnescaped(out_opt, &out_len, slice, escape_ws);
@@ -443,7 +443,7 @@ pub const TvocView = struct {
                     } else |_| {}
                 }
             } else |_| {}
-            appendSlice(out_opt, out_len, k_utf8_replacement);
+            appendSlice(out_opt, out_len, utf8_replacement);
             idx += 1;
         }
     }
@@ -490,7 +490,7 @@ fn runNormalizer(text: []const u8, flags: u8, out_opt: ?[]u8) Error!usize {
     const escape_ws = (flags & flag_escape_ws) != 0;
     const add_dummy = (flags & flag_add_dummy_prefix) != 0;
     const norm_fw = (flags & flag_norm_fullwidth) != 0;
-    const ws_rep: []const u8 = if (escape_ws) k_metaspace else " ";
+    const ws_rep: []const u8 = if (escape_ws) metaspace else " ";
 
     var out_len: usize = 0;
     var has_content = false;
@@ -555,12 +555,12 @@ fn appendUnescaped(out_opt: ?[]u8, out_len: *usize, slice: []const u8, escape_ws
     }
     var i: usize = 0;
     while (i < slice.len) {
-        if (i + k_metaspace.len <= slice.len and
-            std.mem.eql(u8, slice[i..][0..k_metaspace.len], k_metaspace))
+        if (i + metaspace.len <= slice.len and
+            std.mem.eql(u8, slice[i..][0..metaspace.len], metaspace))
         {
             if (out_opt) |out| out[out_len.*] = ' ';
             out_len.* += 1;
-            i += k_metaspace.len;
+            i += metaspace.len;
         } else {
             if (out_opt) |out| out[out_len.*] = slice[i];
             out_len.* += 1;
@@ -590,7 +590,7 @@ fn allocAlignedSlice(comptime T: type, buf: []u8, cursor: *usize, count: usize) 
 
 const test_sut = @This();
 
-const k_ms = "\xe2\x96\x81";
+const ms = "\xe2\x96\x81";
 
 test "unigram Viterbi beats greedy longest-match, normalizes fullwidth ASCII, and handles BOS/EOS" {
     const pieces = [_]test_sut.PieceInput{
@@ -598,13 +598,13 @@ test "unigram Viterbi beats greedy longest-match, normalizes fullwidth ASCII, an
         .{ .text = "<s>", .score = 0.0, .kind = .control }, // 1
         .{ .text = "</s>", .score = 0.0, .kind = .control }, // 2
         .{ .text = "<pad>", .score = 0.0, .kind = .control }, // 3
-        .{ .text = k_ms, .score = -4.0 }, // 4
-        .{ .text = k_ms ++ "ab", .score = -5.0 }, // 5
+        .{ .text = ms, .score = -4.0 }, // 4
+        .{ .text = ms ++ "ab", .score = -5.0 }, // 5
         .{ .text = "c", .score = -5.0 }, // 6 (5+6 => -10.0)
-        .{ .text = k_ms ++ "a", .score = -1.0 }, // 7
+        .{ .text = ms ++ "a", .score = -1.0 }, // 7
         .{ .text = "bc", .score = -1.0 }, // 8 (7+8 => -2.0 wins!)
-        .{ .text = k_ms ++ "hello", .score = -0.5 }, // 9
-        .{ .text = k_ms ++ "world", .score = -0.8 }, // 10
+        .{ .text = ms ++ "hello", .score = -0.5 }, // 9
+        .{ .text = ms ++ "world", .score = -0.8 }, // 10
         .{ .text = "!", .score = -0.4 }, // 11
     };
 
@@ -656,16 +656,16 @@ test "unigram encodes Korean, Japanese, Chinese with glossary user_defined spans
         .{ .text = "__G00__", .score = 0.0, .kind = .user_defined }, // 3
         .{ .text = "__", .score = -0.1 }, // 4 (must NOT split user_defined __G00__)
         .{ .text = "G00", .score = -0.1 }, // 5
-        .{ .text = k_ms, .score = -2.5 }, // 6
+        .{ .text = ms, .score = -2.5 }, // 6
         // Korean pieces:
-        .{ .text = k_ms ++ "\xeb\x82\x98\xeb\x8a\x94", .score = -1.2 }, // 7: _naneun
-        .{ .text = k_ms ++ "\xed\x95\x99\xea\xb5\x90", .score = -1.4 }, // 8: _hakgyo
+        .{ .text = ms ++ "\xeb\x82\x98\xeb\x8a\x94", .score = -1.2 }, // 7: _naneun
+        .{ .text = ms ++ "\xed\x95\x99\xea\xb5\x90", .score = -1.4 }, // 8: _hakgyo
         .{ .text = "\xec\x97\x90", .score = -0.9 }, // 9: -e
-        .{ .text = k_ms ++ "\xea\xb0\x84\xeb\x8b\xa4", .score = -1.1 }, // 10: _ganda
+        .{ .text = ms ++ "\xea\xb0\x84\xeb\x8b\xa4", .score = -1.1 }, // 10: _ganda
         .{ .text = "\xeb\x8b\x98", .score = -1.0 }, // 11: -nim
         .{ .text = "\xec\x9d\x80", .score = -0.8 }, // 12: -eun
         // Japanese pieces:
-        .{ .text = k_ms ++ "\xe7\xa7\x81", .score = -1.1 }, // 13: _watashi
+        .{ .text = ms ++ "\xe7\xa7\x81", .score = -1.1 }, // 13: _watashi
         .{ .text = "\xe3\x81\xaf", .score = -0.6 }, // 14: -wa
         .{ .text = "\xe5\xad\xa6\xe6\xa0\xa1", .score = -1.3 }, // 15: gakkou
         .{ .text = "\xe3\x81\xab", .score = -0.7 }, // 16: -ni
@@ -673,21 +673,21 @@ test "unigram encodes Korean, Japanese, Chinese with glossary user_defined spans
         .{ .text = "\xe3\x81\x95\xe3\x82\x93", .score = -0.9 }, // 18: -san
         .{ .text = "\xe3\x80\x82", .score = -0.5 }, // 19: U+3002 period
         // Chinese pieces:
-        .{ .text = k_ms ++ "\xe4\xbb\x96", .score = -1.0 }, // 20: _ta
+        .{ .text = ms ++ "\xe4\xbb\x96", .score = -1.0 }, // 20: _ta
         .{ .text = "\xe5\x9c\xa8", .score = -0.8 }, // 21: zai
         .{ .text = "\xe7\x9c\x8b", .score = -1.1 }, // 22: kan
         .{ .text = "\xe6\xbc\xab\xe7\x94\xbb", .score = -1.2 }, // 23: manhua
         .{ .text = ".", .score = -0.4 }, // 24
         .{ .text = "!", .score = -0.4 }, // 25
         // English output targets:
-        .{ .text = k_ms ++ "I", .score = -1.0 }, // 26
-        .{ .text = k_ms ++ "go", .score = -1.1 }, // 27
-        .{ .text = k_ms ++ "to", .score = -0.9 }, // 28
-        .{ .text = k_ms ++ "school", .score = -1.5 }, // 29
-        .{ .text = k_ms ++ "He", .score = -1.0 }, // 30
-        .{ .text = k_ms ++ "reads", .score = -1.2 }, // 31
-        .{ .text = k_ms ++ "manga", .score = -1.3 }, // 32
-        .{ .text = k_ms ++ "See", .score = -1.0 }, // 33
+        .{ .text = ms ++ "I", .score = -1.0 }, // 26
+        .{ .text = ms ++ "go", .score = -1.1 }, // 27
+        .{ .text = ms ++ "to", .score = -0.9 }, // 28
+        .{ .text = ms ++ "school", .score = -1.5 }, // 29
+        .{ .text = ms ++ "He", .score = -1.0 }, // 30
+        .{ .text = ms ++ "reads", .score = -1.2 }, // 31
+        .{ .text = ms ++ "manga", .score = -1.3 }, // 32
+        .{ .text = ms ++ "See", .score = -1.0 }, // 33
     };
 
     var wire: [4096]u8 = undefined;
@@ -744,7 +744,7 @@ test "BPE honors merge ranks, leftmost tie-breaking, user_defined spans, and Eng
         .{ .text = "<s>", .score = 0.0, .kind = .control }, // 1
         .{ .text = "</s>", .score = 0.0, .kind = .control }, // 2
         .{ .text = "__G01__", .score = 0.0, .kind = .user_defined }, // 3
-        .{ .text = k_ms, .score = -10.0 }, // 4
+        .{ .text = ms, .score = -10.0 }, // 4
         .{ .text = "p", .score = -20.0 }, // 5
         .{ .text = "l", .score = -21.0 }, // 6
         .{ .text = "a", .score = -22.0 }, // 7
@@ -760,12 +760,12 @@ test "BPE honors merge ranks, leftmost tie-breaking, user_defined spans, and Eng
         .{ .text = "pl", .score = -3.0 }, // 17
         .{ .text = "pla", .score = -4.0 }, // 18
         .{ .text = "play", .score = -5.0 }, // 19
-        .{ .text = k_ms ++ "play", .score = -6.0 }, // 20
+        .{ .text = ms ++ "play", .score = -6.0 }, // 20
         // Korean Hangul two-syllable merge: "hangeul" (han + geul).
         .{ .text = "\xed\x95\x9c", .score = -30.0 }, // 21: han
         .{ .text = "\xea\xb8\x80", .score = -31.0 }, // 22: geul
-        .{ .text = k_ms ++ "\xed\x95\x9c", .score = -7.0 }, // 23: _han
-        .{ .text = k_ms ++ "\xed\x95\x9c\xea\xb8\x80", .score = -8.0 }, // 24: _hangeul
+        .{ .text = ms ++ "\xed\x95\x9c", .score = -7.0 }, // 23: _han
+        .{ .text = ms ++ "\xed\x95\x9c\xea\xb8\x80", .score = -8.0 }, // 24: _hangeul
     };
 
     var wire: [4096]u8 = undefined;
@@ -803,7 +803,7 @@ test "unknown collapsing vs byte fallback UTF-8 reassembly and replacement" {
     // Byte-fallback disabled: adjacent unknown codepoints merge into single unk_id.
     const no_bf_pieces = [_]test_sut.PieceInput{
         .{ .text = "<unk>", .score = 0.0, .kind = .unknown }, // 0
-        .{ .text = k_ms, .score = -1.0 }, // 1
+        .{ .text = ms, .score = -1.0 }, // 1
         .{ .text = "A", .score = -2.0 }, // 2
     };
     var wire_no_bf: [1024]u8 = undefined;
@@ -826,7 +826,7 @@ test "unknown collapsing vs byte fallback UTF-8 reassembly and replacement" {
     // Byte-fallback enabled: multi-byte kanji U+6F22 (E6 BC A2) decomposes and reassembles cleanly.
     const bf_pieces = [_]test_sut.PieceInput{
         .{ .text = "<unk>", .score = 0.0, .kind = .unknown }, // 0
-        .{ .text = k_ms, .score = -1.0 }, // 1
+        .{ .text = ms, .score = -1.0 }, // 1
         .{ .text = "<0xE6>", .score = 0.0, .kind = .byte }, // 2
         .{ .text = "<0xBC>", .score = 0.0, .kind = .byte }, // 3
         .{ .text = "<0xA2>", .score = 0.0, .kind = .byte }, // 4
@@ -853,7 +853,7 @@ test "unknown collapsing vs byte fallback UTF-8 reassembly and replacement" {
 test "encode and decode preserve transactional no-write guarantees on errors" {
     const pieces = [_]test_sut.PieceInput{
         .{ .text = "<unk>", .score = 0.0, .kind = .unknown }, // 0
-        .{ .text = k_ms ++ "ok", .score = -1.0 }, // 1
+        .{ .text = ms ++ "ok", .score = -1.0 }, // 1
     };
     var wire: [1024]u8 = undefined;
     const tvoc_len = try test_sut.writeVocab(.{

@@ -37,7 +37,7 @@ jobs:
       - name: Run core runtime tests
         run: zig build test --summary all
       - name: Check freestanding Cortex-M85 build
-        run: zig build -Dtarget=thumb-freestanding-eabihf -Dcpu=cortex_m85 -Doptimize=ReleaseSmall
+        run: zig build check-freestanding
       - name: Run translate_models tests
         run: |
           zig build --build-file tools/translate_models/build.zig test --summary all

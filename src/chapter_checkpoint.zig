@@ -6,10 +6,10 @@
 //! allocation and validates magic, version, CRC-32, bounds, UTF-8, and `TGL1`.
 
 const std = @import("std");
-const crc32 = @import("crc32");
-const err_mod = @import("err");
-const glossary = @import("glossary");
-const sidecar = @import("sidecar");
+const crc32 = @import("crc32.zig");
+const err_mod = @import("err.zig");
+const glossary = @import("glossary.zig");
+const sidecar = @import("sidecar.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -29,7 +29,7 @@ pub const default_batch: usize = 8;
 pub const default_batt_pct: u8 = 25;
 pub const max_glossary_bytes: usize = 3072;
 
-/// Source trigger that enqueued a chapter job (`fw_translate_job_trigger_t`).
+/// Source trigger that enqueued a chapter job.
 pub const Trigger = enum(u8) {
     mdl_download = 1,
     user_request = 2,
@@ -43,7 +43,7 @@ pub const Trigger = enum(u8) {
     }
 };
 
-/// Scheduler operational state (`fw_translate_job_state_t`).
+/// Scheduler operational state.
 pub const State = enum(u8) {
     idle = 0,
     running = 1,
@@ -53,7 +53,7 @@ pub const State = enum(u8) {
     failed = 5,
 };
 
-/// Active chapter pipeline stage (`fw_translate_job_stage_t`).
+/// Active chapter pipeline stage.
 pub const Stage = enum(u8) {
     none = 0,
     detect_ocr = 1,
@@ -83,7 +83,7 @@ pub const PauseReason = enum(u8) {
     low_battery = 3,
 };
 
-/// Per-chapter status exposed to reader UI (`fw_translate_job_chapter_state_t`).
+/// Per-chapter status exposed to reader UI.
 pub const ChapterState = enum(u8) {
     none = 0,
     queued = 1,
@@ -91,16 +91,16 @@ pub const ChapterState = enum(u8) {
     paused = 3,
 };
 
-/// C ABI power and foreground contention sample (`fw_translate_job_env_t`).
-pub const EnvState = extern struct {
+/// power and foreground contention sample.
+pub const EnvState = struct {
     battery_pct: u8 = 100,
     charging: u8 = 0,
     reader_active: u8 = 0,
     display_busy: u8 = 0,
 };
 
-/// C ABI OCR page-detector output item (`fw_translate_job_ocr_bubble_t`).
-pub const OcrBubble = extern struct {
+/// OCR page-detector output item.
+pub const OcrBubble = struct {
     x: u16,
     y: u16,
     w: u16,
@@ -114,14 +114,14 @@ pub const OcrBubble = extern struct {
     source_len: u32,
 };
 
-/// C ABI byte span within flat batch translation buffers (`fw_translate_job_span_t`).
-pub const Span = extern struct {
+/// byte span within flat batch translation buffers.
+pub const Span = struct {
     off: u32 = 0,
     len: u32 = 0,
 };
 
-/// C ABI observable scheduler snapshot (`fw_translate_job_status_t`).
-pub const Status = extern struct {
+/// observable scheduler snapshot.
+pub const Status = struct {
     active_title_id: u32 = 0,
     active_chapter_order: u32 = 0,
     checkpoint_seq: u32 = 0,
@@ -129,7 +129,7 @@ pub const Status = extern struct {
     page_count: u16 = 0,
     pages_ocr_done: u16 = 0,
     pages_translated_done: u16 = 0,
-    last_error: u16 = 0,
+    last_error: ?Error = null,
     state: u8 = @backingInt(State.idle),
     stage: u8 = @backingInt(Stage.none),
     pause_reason: u8 = @backingInt(PauseReason.none),
@@ -162,8 +162,8 @@ pub fn validateOcrBubbles(items: []const OcrBubble, text_buf: []const u8, pw: u1
     return extra_pool;
 }
 
-/// C ABI chapter descriptor (`fw_translate_job_chapter_t`).
-pub const ChapterSpec = extern struct {
+/// chapter descriptor.
+pub const ChapterSpec = struct {
     sidecar_key: sidecar.SidecarKey = .{
         .chapter_hash = @splat(0),
         .detector_model_version = 0,

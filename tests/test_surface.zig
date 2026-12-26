@@ -6,7 +6,7 @@
 //! (`EinkSurface`) without external graphics dependencies.
 
 const std = @import("std");
-const overlay = @import("overlay");
+const overlay = @import("fw_translate").overlay;
 
 pub const Face = overlay.Face;
 pub const Weight = overlay.Weight;
@@ -336,26 +336,26 @@ pub fn paintTable(comptime Target: type, target: *Target, caps: *const overlay.C
         fn cast(user: ?*anyopaque) *Target {
             return @ptrCast(@alignCast(user.?));
         }
-        fn fillRect(user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) callconv(.c) void {
+        fn fillRect(user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void {
             cast(user).fill(.{ .x = x, .y = y, .w = w, .h = h }, color);
         }
-        fn drawText(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, fg: u32, bg: u32) callconv(.c) void {
+        fn drawText(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, fg: u32, bg: u32) void {
             cast(user).drawText(str, x, y, fg, bg);
         }
-        fn textSize(_: ?*anyopaque, str: [*:0]const u8, out_w: *i32, out_h: *i32) callconv(.c) void {
+        fn textSize(_: ?*anyopaque, str: [*:0]const u8, out_w: *i32, out_h: *i32) void {
             const ext = measureCstr(str, .regular, 0);
             out_w.* = @intCast(ext.width);
             out_h.* = @intCast(ext.height);
         }
-        fn drawTextFace(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, _: u8, fg: u32, bg: u32) callconv(.c) void {
+        fn drawTextFace(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, _: u8, fg: u32, bg: u32) void {
             cast(user).drawText(str, x, y, fg, bg);
         }
-        fn textSizeFace(_: ?*anyopaque, str: [*:0]const u8, _: u8, out_w: *i32, out_h: *i32) callconv(.c) void {
+        fn textSizeFace(_: ?*anyopaque, str: [*:0]const u8, _: u8, out_w: *i32, out_h: *i32) void {
             const ext = measureCstr(str, .regular, 0);
             out_w.* = @intCast(ext.width);
             out_h.* = @intCast(ext.height);
         }
-        fn drawTextStyle(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) callconv(.c) void {
+        fn drawTextStyle(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void {
             cast(user).drawTextStyle(
                 str,
                 x,
@@ -367,18 +367,18 @@ pub fn paintTable(comptime Target: type, target: *Target, caps: *const overlay.C
                 bg,
             );
         }
-        fn textSizeStyle(_: ?*anyopaque, str: [*:0]const u8, _: u8, weight: u8, size: u8, out_w: *i32, out_h: *i32) callconv(.c) void {
+        fn textSizeStyle(_: ?*anyopaque, str: [*:0]const u8, _: u8, weight: u8, size: u8, out_w: *i32, out_h: *i32) void {
             const ext = measureCstr(str, Weight.fromRaw(weight) orelse .regular, size);
             out_w.* = @intCast(ext.width);
             out_h.* = @intCast(ext.height);
         }
-        fn drawLine(user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) callconv(.c) void {
+        fn drawLine(user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void {
             cast(user).line(x0, y0, x1, y1, color);
         }
-        fn pushClip(user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32) callconv(.c) void {
+        fn pushClip(user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32) void {
             cast(user).pushClip(.{ .x = x, .y = y, .w = w, .h = h });
         }
-        fn popClip(user: ?*anyopaque) callconv(.c) void {
+        fn popClip(user: ?*anyopaque) void {
             cast(user).popClip();
         }
     };

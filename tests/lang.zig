@@ -4,8 +4,9 @@
 //! Unit tests for Unicode script range + per-title hint language selection.
 
 const std = @import("std");
-const lang = @import("lang");
-const sidecar = @import("sidecar");
+const fw_translate = @import("fw_translate");
+const lang = fw_translate.lang;
+const sidecar = fw_translate.sidecar;
 
 test "parseLanguageHint maps MDL language tags case-insensitively" {
     try std.testing.expectEqual(sidecar.Language.korean, lang.parseLanguageHint("ko"));

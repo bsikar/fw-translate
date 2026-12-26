@@ -1,14 +1,12 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Unit and C ABI tests for DB detector post-processing: thresholding,
+//! Unit tests for DB detector post-processing: thresholding,
 //! streaming connected components, furigana suppression, bubble grouping,
 //! and manga RTL vs webtoon TTB reading order.
 
 const std = @import("std");
-const abi = @import("detector_post_abi");
-const det = @import("detector_post");
-const err_mod = @import("err");
+const det = @import("fw_translate").detector_post;
 
 fn paintRect(map: []f32, w: usize, x0: usize, y0: usize, rw: usize, rh: usize, val: f32) void {
     var y = y0;
@@ -184,7 +182,7 @@ test "manga RTL vs webtoon TTB reading order and bubble_map grouping work determ
     try std.testing.expectEqual(@as(u16, 140), bubbles[2].x);
 }
 
-test "strided NHWC int8 quantization matches float post-processing and enforces C ABI error guards" {
+test "strided NHWC int8 quantization matches float post-processing and enforces error guards" {
     const w: usize = 12;
     const h: usize = 10;
     // 2-channel interleaved [H, W, 2] with row padding (+2 bytes per row => stride = 26)
@@ -205,17 +203,14 @@ test "strided NHWC int8 quantization matches float post-processing and enforces 
         }
     }
 
-    var needed: usize = 0;
-    try std.testing.expectEqual(err_mod.k_ra8_ok, abi.fw_translate_det_work_bytes(w, 8, &needed));
+    const needed = try det.minWorkBytes(w, 8);
     var work: [4096]u8 = undefined;
     try std.testing.expect(needed <= work.len);
 
-    var out_lines: [4]abi.DetLine = @splat(std.mem.zeroes(abi.DetLine));
-    var out_bubbles: [4]abi.DetBubble = @splat(std.mem.zeroes(abi.DetBubble));
-    var out_sum: abi.DetSummary = std.mem.zeroes(abi.DetSummary);
-    out_sum.line_count = 777;
+    var out_lines: [4]det.DetLine = @splat(std.mem.zeroes(det.DetLine));
+    var out_bubbles: [4]det.DetBubble = @splat(std.mem.zeroes(det.DetBubble));
 
-    const cfg_i8: abi.DetCfg = .{
+    const cfg_i8: det.DetCfg = .{
         .map_width = w,
         .map_height = h,
         .row_stride = row_stride,
@@ -227,49 +222,39 @@ test "strided NHWC int8 quantization matches float post-processing and enforces 
         .max_components = 8,
     };
 
-    // Null pointer & unmatched optional bubble_len errors must preserve out_sum!
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_null_ptr,
-        abi.fw_translate_det_post_i8(&nhwc_i8, nhwc_i8.len, 0.005, -100, null, 0, 0.005, -100, &cfg_i8, &work, needed, &out_lines, 4, &out_bubbles, 4, null),
-    );
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_invalid_size,
-        abi.fw_translate_det_post_i8(&nhwc_i8, nhwc_i8.len, 0.005, -100, null, 5, 0.005, -100, &cfg_i8, &work, needed, &out_lines, 4, &out_bubbles, 4, &out_sum),
-    );
-    try std.testing.expectEqual(@as(u32, 777), out_sum.line_count);
-
     // Valid interleaved i8 post-processing
-    const bub_slice_ptr: [*]const i8 = @ptrCast(nhwc_i8[1..].ptr);
-    try std.testing.expectEqual(
-        err_mod.k_ra8_ok,
-        abi.fw_translate_det_post_i8(&nhwc_i8, nhwc_i8.len, 0.005, -100, bub_slice_ptr, nhwc_i8.len - 1, 0.005, -100, &cfg_i8, &work, needed, &out_lines, 4, &out_bubbles, 4, &out_sum),
+    const out_sum = try det.postProcessI8(
+        &nhwc_i8,
+        0.005,
+        -100,
+        nhwc_i8[1..],
+        0.005,
+        -100,
+        cfg_i8,
+        work[0..needed],
+        &out_lines,
+        &out_bubbles,
     );
     try std.testing.expectEqual(@as(u32, 1), out_sum.line_count);
     try std.testing.expectEqual(@as(u32, 1), out_sum.bubble_count);
     try std.testing.expectEqual(@as(u16, 9000), out_lines[0].confidence_bps);
 
     // Cross-check against packed f32 reference
-    var f_lines: [4]abi.DetLine = @splat(std.mem.zeroes(abi.DetLine));
-    var f_bubbles: [4]abi.DetBubble = @splat(std.mem.zeroes(abi.DetBubble));
-    var f_sum: abi.DetSummary = undefined;
+    var f_lines: [4]det.DetLine = @splat(std.mem.zeroes(det.DetLine));
+    var f_bubbles: [4]det.DetBubble = @splat(std.mem.zeroes(det.DetBubble));
     var cfg_f32 = cfg_i8;
     cfg_f32.row_stride = 0;
     cfg_f32.elem_stride = 0;
-    try std.testing.expectEqual(
-        err_mod.k_ra8_ok,
-        abi.fw_translate_det_post_f32(&txt_ref, txt_ref.len, &bub_ref, bub_ref.len, &cfg_f32, &work, needed, &f_lines, 4, &f_bubbles, 4, &f_sum),
-    );
+    const f_sum = try det.postProcessF32(&txt_ref, &bub_ref, cfg_f32, work[0..needed], &f_lines, &f_bubbles);
     try std.testing.expectEqual(out_sum.line_count, f_sum.line_count);
     try std.testing.expectEqual(out_lines[0].x, f_lines[0].x);
     try std.testing.expectEqual(out_lines[0].w, f_lines[0].w);
     try std.testing.expectEqual(out_bubbles[0].confidence_bps, f_bubbles[0].confidence_bps);
 
-    // NaN in float map fails with invalid_arg and preserves caller out_sum.
+    // NaN in float map fails with InvalidArg.
     txt_ref[0] = std.math.nan(f32);
-    f_sum.bubble_count = 888;
-    try std.testing.expectEqual(
-        err_mod.k_ra8_err_invalid_arg,
-        abi.fw_translate_det_post_f32(&txt_ref, txt_ref.len, null, 0, &cfg_f32, &work, needed, &f_lines, 4, &f_bubbles, 4, &f_sum),
+    try std.testing.expectError(
+        error.InvalidArg,
+        det.postProcessF32(&txt_ref, null, cfg_f32, work[0..needed], &f_lines, &f_bubbles),
     );
-    try std.testing.expectEqual(@as(u32, 888), f_sum.bubble_count);
 }

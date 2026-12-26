@@ -3,8 +3,7 @@
 Host build tool that fetches pinned Apache-2.0 OCR ONNX checkpoints and SIL OFL
 fonts, converts fixed-shape NHWC Keras models completely offline (no `onnx2tf`
 network calls), quantizes to full-integer INT8 TFLite, compiles with pinned
-Arm Ethos-U Vela (`5.1.0`), distills `.npub` containers via
-[`tools/vela/src/vela_gen.py`](https://github.com/bsikar/ra8-firmware/blob/dev/tools/vela/src/vela_gen.py), emits compact `.tchr`
+Arm Ethos-U Vela (`5.1.0`), distills `.npub` containers, emits compact `.tchr`
 CTC character tables for [`fw_translate`](../../),
 and generates deterministic Zig/binary golden test fixtures.
 
@@ -28,7 +27,7 @@ into git-ignored `build/translate_models/`.
 ## Commands
 
 Run offline verification of committed `.tchr` tables, manifests, unit tests, and
-real-model `fw_translate` Zig C ABI golden parity:
+real-model `fw_translate` Zig golden parity:
 
 ```bash
 python3 -m unittest discover -s tools/translate_models/tests -v
@@ -50,10 +49,9 @@ python3 tools/translate_models/src/build_translate_models.py --build det ko zh j
 - **SRAM budget & CPU fallback ops:** all four compiled models fit inside the
   `1664 KiB` Ethos-U55 SRAM budget with **0 CPU-fallback operators** (`[]`,
   100.0% NPU offload inside the compiled `.npub` graphs). Image preprocessing
-  (`fw_translate_ocr_preprocess_i8`), DB post-processing/furigana suppression
-  (`fw_translate_det_post_i8`), and CTC greedy decoding
-  (`fw_translate_ctc_decode_i8`) are handled explicitly in Zig/C by
-  `fw_translate`.
+  (`ocr_preprocess.preprocessCropRotateToI8`), DB post-processing/furigana
+  suppression (`detector_post.postProcessI8`), and CTC greedy decoding
+  (`ctc_decode.decodeI8`) are handled explicitly in pure Zig by `fw_translate`.
 - **Vocabulary pruning:**
   - `ko`: KS X 1001 Hangul syllables (`2,446` total classes incl. blank/ASCII/punct/space) -> `generated/ko_charset.tchr`.
   - `zh`: GB2312 + Big5 Level-1 Hanzi (`5,100` total classes) -> `generated/zh_charset.tchr`.
@@ -79,6 +77,6 @@ verified byte-for-byte identical `.npub` SHA-256 digests across all four models:
 - Short CUDA INT8 fake-quantization helper (`src/qat_finetune.py`, 100 steps, seed 42, `cuda:0`):
   - `det`: loss `0.693101 -> 0.417624` (`0.478s`)
   - `ocr`: loss `4.167904 -> 3.777722` (`0.362s`)
-- Freshly rebuilt and verified with `src/vela_compat_check.py` (exact `libs/core/fw_npu/src/vela.zig` `NPU1` header, FNV-1a digest, bounds, and `OP_STOP`):
-  - `ra8_translate_det.npub`: `650,352 B`, 5 regions, `fnv1a=ok`, `cmd_words=2852`, `stop=True` (**PASS**)
-  - `ra8_translate_ja.npub`: `2,141,196 B`, 5 regions, `fnv1a=ok`, `cmd_words=63659`, `stop=True` (**PASS**)
+- Freshly rebuilt and verified with `src/vela_compat_check.py` (`NPU1` header, FNV-1a digest, bounds, and `OP_STOP`):
+  - `fw_translate_det.npub`: `650,352 B`, 5 regions, `fnv1a=ok`, `cmd_words=2852`, `stop=True` (**PASS**)
+  - `fw_translate_ja.npub`: `2,141,196 B`, 5 regions, `fnv1a=ok`, `cmd_words=63659`, `stop=True` (**PASS**)
