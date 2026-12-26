@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.0
+        run: |
+          curl -fsSL "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o /tmp/zig.tar.xz
+          mkdir -p /tmp/zig-0.17.0
+          tar -xf /tmp/zig.tar.xz -C /tmp/zig-0.17.0 --strip-components=1
+          echo "/tmp/zig-0.17.0" >> "$GITHUB_PATH"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pip numpy pytest
+      - name: Verify formatting
+        run: |
+          zig fmt --check build.zig src tests
+          zig fmt --check tools/translate_models/build.zig tools/translate_models/tests
+          zig fmt --check tools/translate_eval/build.zig tools/translate_eval/src tools/translate_eval/tests
+          zig fmt --check tools/marian_conv/zig_runner/build.zig tools/marian_conv/zig_runner/src tools/marian_conv/zig_runner/tests
+      - name: Run core runtime tests
+        run: zig build test --summary all
+      - name: Check freestanding Cortex-M85 build
+        run: zig build -Dtarget=thumb-freestanding-eabihf -Dcpu=cortex_m85 -Doptimize=ReleaseSmall
+      - name: Run translate_models tests
+        run: |
+          zig build --build-file tools/translate_models/build.zig test --summary all
+          python3 -m unittest discover -s tools/translate_models/tests -v
+          python3 tools/translate_models/src/build_translate_models.py --check
+      - name: Run translate_eval tests
+        run: zig build --build-file tools/translate_eval/build.zig test --summary all
+      - name: Run marian_conv tests
+        run: |
+          zig build --build-file tools/marian_conv/zig_runner/build.zig test --summary all
+          pytest tools/marian_conv/tests/test_marian_conv.py
