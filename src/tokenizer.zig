@@ -584,8 +584,8 @@ fn allocAlignedSlice(comptime T: type, buf: []u8, cursor: *usize, count: usize) 
     const start = cursor.* + pad;
     cursor.* = end;
     if (count == 0) return &.{};
-    const typed: [*]T = @ptrCast(@alignCast(buf.ptr + start));
-    return typed[0..count];
+    const aligned: []align(@alignOf(T)) u8 = @alignCast(buf[start..end]);
+    return std.mem.bytesAsSlice(T, aligned);
 }
 
 const test_sut = @This();

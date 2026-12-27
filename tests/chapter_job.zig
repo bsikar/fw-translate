@@ -47,34 +47,25 @@ fn mockOcrPage(
     user: ?*anyopaque,
     chapter: *const job.ChapterSpec,
     page_index: u16,
-    max_bubbles_in: u16,
-    out_w: *u16,
-    out_h: *u16,
-    out_bubbles: [*]job.OcrBubble,
-    out_count: *u16,
-    out_text: [*]u8,
-    text_cap: usize,
-    out_text_len: *usize,
-) job.Error!void {
+    out_bubbles: []job.OcrBubble,
+    out_text: []u8,
+) job.Error!job.OcrPageResult {
     _ = chapter;
-    _ = max_bubbles_in;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
     if (ctx.fail_on_ocr_page) |bad_p| {
         if (page_index == bad_p) return job.Error.InvalidState;
     }
     if (page_index < ctx.ocr_calls.len) ctx.ocr_calls[page_index] += 1;
 
-    out_w.* = 320;
-    out_h.* = 240;
     var cur: usize = 0;
-    const text_dst = out_text[0..text_cap];
+    var bubble_count: u16 = 0;
 
     switch (page_index) {
         0 => {
             const s0 = ja_tanaka_san ++ " " ++ ja_wait;
             const s1 = ja_run;
-            const off0 = writeSrc(text_dst, &cur, s0);
-            const off1 = writeSrc(text_dst, &cur, s1);
+            const off0 = writeSrc(out_text, &cur, s0);
+            const off1 = writeSrc(out_text, &cur, s1);
             out_bubbles[0] = .{
                 .x = 20,
                 .y = 20,
@@ -101,15 +92,15 @@ fn mockOcrPage(
                 .source_off = off1,
                 .source_len = @intCast(s1.len),
             };
-            out_count.* = 2;
+            bubble_count = 2;
         },
         1 => {
             // Pure artwork spread with zero speech bubbles.
-            out_count.* = 0;
+            bubble_count = 0;
         },
         else => {
             const s2 = ja_tanaka_san;
-            const off2 = writeSrc(text_dst, &cur, s2);
+            const off2 = writeSrc(out_text, &cur, s2);
             out_bubbles[0] = .{
                 .x = 40,
                 .y = 30,
@@ -123,54 +114,48 @@ fn mockOcrPage(
                 .source_off = off2,
                 .source_len = @intCast(s2.len),
             };
-            out_count.* = 1;
+            bubble_count = 1;
         },
     }
-    out_text_len.* = cur;
+    return .{
+        .page_w = 320,
+        .page_h = 240,
+        .bubble_count = bubble_count,
+        .text_len = cur,
+    };
 }
 
 fn mockTranslateTerm(
     user: ?*anyopaque,
     source_lang: u8,
-    src_utf8: [*]const u8,
-    src_len: usize,
-    out_eng: [*]u8,
-    out_eng_cap: usize,
-    out_eng_len: *usize,
-) job.Error!void {
+    src_utf8: []const u8,
+    out_eng: []u8,
+) job.Error!usize {
     _ = source_lang;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
     ctx.term_calls += 1;
-    const src = src_utf8[0..src_len];
-    const eng = if (std.mem.eql(u8, src, ja_tanaka_stem)) "Tanaka" else "Ally";
-    if (eng.len > out_eng_cap) return job.Error.InvalidSize;
+    const eng = if (std.mem.eql(u8, src_utf8, ja_tanaka_stem)) "Tanaka" else "Ally";
+    if (eng.len > out_eng.len) return job.Error.InvalidSize;
     @memcpy(out_eng[0..eng.len], eng);
-    out_eng_len.* = eng.len;
+    return eng.len;
 }
 
 fn mockTranslateBatch(
     user: ?*anyopaque,
     nmt_model: u8,
-    src_buf: [*]const u8,
-    src_bytes: usize,
-    src_spans: [*]const job.Span,
-    item_count: u16,
-    out_eng_buf: [*]u8,
-    out_eng_cap: usize,
-    out_eng_spans: [*]job.Span,
+    src_buf: []const u8,
+    src_spans: []const job.Span,
+    out_eng_buf: []u8,
+    out_eng_spans: []job.Span,
 ) job.Error!void {
     _ = nmt_model;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
     ctx.batch_calls += 1;
-    ctx.batch_items_max = @max(ctx.batch_items_max, item_count);
+    ctx.batch_items_max = @max(ctx.batch_items_max, @as(u16, @intCast(src_spans.len)));
 
     var cursor: usize = 0;
-    const src = src_buf[0..src_bytes];
-    const dst = out_eng_buf[0..out_eng_cap];
-    var i: usize = 0;
-    while (i < item_count) : (i += 1) {
-        const sp = src_spans[i];
-        const s = src[sp.off..][0..sp.len];
+    for (src_spans, out_eng_spans) |sp, *out_sp| {
+        const s = src_buf[sp.off..][0..sp.len];
         var tmp: [256]u8 = undefined;
         const translated = if (std.mem.startsWith(u8, s, "__G00__")) blk: {
             if (std.mem.indexOf(u8, s, ja_wait) != null) {
@@ -180,45 +165,42 @@ fn mockTranslateBatch(
         } else blk: {
             break :blk "Run now!";
         };
-        if (cursor + translated.len > dst.len) return job.Error.InvalidSize;
-        @memcpy(dst[cursor..][0..translated.len], translated);
-        out_eng_spans[i] = .{ .off = @intCast(cursor), .len = @intCast(translated.len) };
+        if (cursor + translated.len > out_eng_buf.len) return job.Error.InvalidSize;
+        @memcpy(out_eng_buf[cursor..][0..translated.len], translated);
+        out_sp.* = .{ .off = @intCast(cursor), .len = @intCast(translated.len) };
         cursor += translated.len;
     }
 }
 
 fn mockSaveCheckpoint(
     user: ?*anyopaque,
-    ckpt_bytes: [*]const u8,
-    ckpt_len: usize,
+    ckpt_bytes: []const u8,
 ) job.Error!void {
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
-    if (ckpt_len == 0) {
+    if (ckpt_bytes.len == 0) {
         ctx.ckpt_len = 0;
         ctx.ckpt_cleared = true;
         return;
     }
-    if (ckpt_len > ctx.ckpt_buf.len) return job.Error.InvalidSize;
-    @memcpy(ctx.ckpt_buf[0..ckpt_len], ckpt_bytes[0..ckpt_len]);
-    ctx.ckpt_len = ckpt_len;
+    if (ckpt_bytes.len > ctx.ckpt_buf.len) return job.Error.InvalidSize;
+    @memcpy(ctx.ckpt_buf[0..ckpt_bytes.len], ckpt_bytes);
+    ctx.ckpt_len = ckpt_bytes.len;
     ctx.ckpt_cleared = false;
 }
 
 fn mockCommitChapter(
     user: ?*anyopaque,
     chapter: *const job.ChapterSpec,
-    trn1_bytes: [*]const u8,
-    trn1_len: usize,
-    tgl1_bytes: [*]const u8,
-    tgl1_len: usize,
+    trn1_bytes: []const u8,
+    tgl1_bytes: []const u8,
 ) job.Error!void {
     _ = chapter;
     const ctx: *MockCtx = @ptrCast(@alignCast(user.?));
-    if (trn1_len > ctx.trn1_buf.len or tgl1_len > ctx.tgl1_buf.len) return job.Error.InvalidSize;
-    @memcpy(ctx.trn1_buf[0..trn1_len], trn1_bytes[0..trn1_len]);
-    ctx.trn1_len = trn1_len;
-    if (tgl1_len > 0) @memcpy(ctx.tgl1_buf[0..tgl1_len], tgl1_bytes[0..tgl1_len]);
-    ctx.tgl1_len = tgl1_len;
+    if (trn1_bytes.len > ctx.trn1_buf.len or tgl1_bytes.len > ctx.tgl1_buf.len) return job.Error.InvalidSize;
+    @memcpy(ctx.trn1_buf[0..trn1_bytes.len], trn1_bytes);
+    ctx.trn1_len = trn1_bytes.len;
+    if (tgl1_bytes.len > 0) @memcpy(ctx.tgl1_buf[0..tgl1_bytes.len], tgl1_bytes);
+    ctx.tgl1_len = tgl1_bytes.len;
 }
 
 fn testChapterSpec(title_id: u32, order: u32, unread: u8, pages: u16) job.ChapterSpec {

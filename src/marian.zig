@@ -217,10 +217,10 @@ fn bindWorkspace(work_buf: []u8, sizes: WorkSizes) Error!WorkMem {
     const f32_bytes = sizes.total_f32_elems * @sizeOf(f32);
     if (work_buf.len < skip + f32_bytes + sizes.max_dim) return Error.InvalidSize;
 
-    const f32_ptr: [*]f32 = @ptrCast(@alignCast(work_buf.ptr + skip));
-    const f32_pool = f32_ptr[0..sizes.total_f32_elems];
+    const f32_bytes_slice: []align(@alignOf(f32)) u8 = @alignCast(work_buf[skip .. skip + f32_bytes]);
+    const f32_pool: []f32 = std.mem.bytesAsSlice(f32, f32_bytes_slice);
     const q_bytes = work_buf[skip + f32_bytes .. skip + f32_bytes + sizes.max_dim];
-    const q_ptr: [*]i8 = @ptrCast(q_bytes.ptr);
+    const q_pool: []i8 = std.mem.bytesAsSlice(i8, q_bytes);
 
     var cursor: usize = 0;
     const enc_x = takeF32(f32_pool, &cursor, sizes.enc_seq_elems);
@@ -261,7 +261,7 @@ fn bindWorkspace(work_buf: []u8, sizes: WorkSizes) Error!WorkMem {
         .f32_tmp_a = f32_tmp_a,
         .f32_tmp_b = f32_tmp_b,
         .attn_scores = attn_scores,
-        .q_tmp = q_ptr[0..sizes.max_dim],
+        .q_tmp = q_pool,
     };
 }
 

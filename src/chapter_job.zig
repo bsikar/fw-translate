@@ -56,7 +56,15 @@ pub const Span = ckpt.Span;
 /// observable scheduler snapshot.
 pub const Status = ckpt.Status;
 
-/// injected pipeline callbacks.
+/// OCR page callback output summary.
+pub const OcrPageResult = struct {
+    page_w: u16,
+    page_h: u16,
+    bubble_count: u16,
+    text_len: usize,
+};
+
+/// Injected pipeline callbacks.
 pub const Hooks = struct {
     user: ?*anyopaque = null,
     paint: ?*const overlay.Paint = null,
@@ -64,54 +72,37 @@ pub const Hooks = struct {
         user: ?*anyopaque,
         chapter: *const ChapterSpec,
         page_index: u16,
-        max_bubbles_in: u16,
-        out_page_w: *u16,
-        out_page_h: *u16,
-        out_bubbles: [*]OcrBubble,
-        out_bubble_count: *u16,
-        out_text_buf: [*]u8,
-        text_cap: usize,
-        out_text_len: *usize,
-    ) Error!void = null,
+        out_bubbles: []OcrBubble,
+        out_text_buf: []u8,
+    ) Error!OcrPageResult = null,
     translate_term: ?*const fn (
         user: ?*anyopaque,
         source_lang: u8,
-        src_utf8: [*]const u8,
-        src_len: usize,
-        out_eng_utf8: [*]u8,
-        out_eng_cap: usize,
-        out_eng_len: *usize,
-    ) Error!void = null,
+        src_utf8: []const u8,
+        out_eng_utf8: []u8,
+    ) Error!usize = null,
     translate_batch: ?*const fn (
         user: ?*anyopaque,
         nmt_model: u8,
-        src_buf: [*]const u8,
-        src_bytes: usize,
-        src_spans: [*]const Span,
-        item_count: u16,
-        out_eng_buf: [*]u8,
-        out_eng_cap: usize,
-        out_eng_spans: [*]Span,
+        src_buf: []const u8,
+        src_spans: []const Span,
+        out_eng_buf: []u8,
+        out_eng_spans: []Span,
     ) Error!void = null,
     load_glossary: ?*const fn (
         user: ?*anyopaque,
         title_id: u32,
-        out_tgl_buf: [*]u8,
-        out_tgl_cap: usize,
-        out_tgl_len: *usize,
-    ) Error!void = null,
+        out_tgl_buf: []u8,
+    ) Error!usize = null,
     save_checkpoint: ?*const fn (
         user: ?*anyopaque,
-        ckpt_bytes: [*]const u8,
-        ckpt_len: usize,
+        ckpt_bytes: []const u8,
     ) Error!void = null,
     commit_chapter: ?*const fn (
         user: ?*anyopaque,
         chapter: *const ChapterSpec,
-        trn1_bytes: [*]const u8,
-        trn1_len: usize,
-        tgl1_bytes: [*]const u8,
-        tgl1_len: usize,
+        trn1_bytes: []const u8,
+        tgl1_bytes: []const u8,
     ) Error!void = null,
 };
 
@@ -266,8 +257,7 @@ pub fn cancel(work_buf: []u8, title_id: u32, chapter_order: u32, hooks: ?*const 
         clearActiveChapter(ws);
         if (hooks) |h| {
             if (h.save_checkpoint) |save_fn| {
-                const empty: [1]u8 = .{0};
-                save_fn(h.user, &empty, 0) catch {};
+                save_fn(h.user, &.{}) catch {};
             }
         }
         return;
@@ -505,23 +495,17 @@ fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
         return;
     }
 
-    var pw: u16 = 0;
-    var ph: u16 = 0;
-    var bcount: u16 = 0;
-    var text_len: usize = 0;
-    try ocr_fn(
+    const ocr_res = try ocr_fn(
         hooks.user,
         &ws.active,
         ws.pages_ocr_done,
-        max_page_bubbles,
-        &pw,
-        &ph,
         &ws.stage_ocr_bubbles,
-        &bcount,
         &ws.stage_text_a,
-        ws.stage_text_a.len,
-        &text_len,
     );
+    const pw = ocr_res.page_w;
+    const ph = ocr_res.page_h;
+    const bcount = ocr_res.bubble_count;
+    const text_len = ocr_res.text_len;
 
     if (pw == 0 or ph == 0) return Error.ValidationFailed;
     if (bcount > max_page_bubbles or text_len > ws.stage_text_a.len) {
@@ -616,8 +600,11 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
     if (hooks.load_glossary) |load_fn| {
         var tgl_len: usize = 0;
         var load_ok = true;
-        load_fn(hooks.user, ws.active.title_id, &ws.tgl1_buf, ws.tgl1_buf.len, &tgl_len) catch |e| switch (e) {
-            Error.NotFound => load_ok = false,
+        tgl_len = load_fn(hooks.user, ws.active.title_id, &ws.tgl1_buf) catch |e| switch (e) {
+            Error.NotFound => blk: {
+                load_ok = false;
+                break :blk 0;
+            },
             else => return e,
         };
         if (load_ok and tgl_len > 0) {
@@ -652,15 +639,11 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
             var ci: usize = 0;
             while (ci < cand_count) : (ci += 1) {
                 const cand = ws.candidates[ci];
-                var eng_len: usize = 0;
-                try term_fn(
+                const eng_len = try term_fn(
                     hooks.user,
                     @backingInt(ws.resolved_lang),
-                    cand.stem_slice.ptr,
-                    cand.stem_slice.len,
+                    cand.stem_slice,
                     &ws.stage_text_a,
-                    ws.stage_text_a.len,
-                    &eng_len,
                 );
                 if (eng_len == 0 or eng_len > ws.stage_text_a.len) continue;
                 const eng_slice = ws.stage_text_a[0..eng_len];
@@ -751,13 +734,10 @@ fn translateAndFitPageBubbles(
         try batch_fn(
             hooks.user,
             nmt_model,
-            &ws.stage_text_a,
-            masked_total,
-            &src_spans,
-            @intCast(count),
+            ws.stage_text_a[0..masked_total],
+            src_spans[0..count],
             &ws.stage_text_b,
-            ws.stage_text_b.len,
-            &eng_spans,
+            eng_spans[0..count],
         );
 
         k = 0;
@@ -845,15 +825,12 @@ fn runCommitSidecarStep(ws: *Workspace, hooks: *const Hooks) Error!void {
     try commit_fn(
         hooks.user,
         &ws.active,
-        &ws.io_buf,
-        trn1_len,
-        &ws.tgl1_buf,
-        ws.tgl1_len,
+        ws.io_buf[0..trn1_len],
+        ws.tgl1_buf[0..ws.tgl1_len],
     );
 
     if (hooks.save_checkpoint) |save_fn| {
-        const empty: [1]u8 = .{0};
-        try save_fn(hooks.user, &empty, 0);
+        try save_fn(hooks.user, &.{});
     }
 
     ws.has_active = false;
@@ -878,7 +855,7 @@ fn emitCheckpoint(ws: *Workspace, hooks: *const Hooks) Error!void {
         .tgl1_bytes = ws.tgl1_buf[0..ws.tgl1_len],
     }, &ws.io_buf);
 
-    return save_fn(hooks.user, &ws.io_buf, len);
+    return save_fn(hooks.user, ws.io_buf[0..len]);
 }
 
 fn clearActiveChapter(ws: *Workspace) void {

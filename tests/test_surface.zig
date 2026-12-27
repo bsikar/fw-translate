@@ -55,9 +55,9 @@ fn fontMetrics(size: u8) struct { char_w: u32, height: u32 } {
     };
 }
 
-fn measureCstr(str: [*:0]const u8, weight: Weight, size: u8) Extent {
+fn measureSlice(str: []const u8, weight: Weight, size: u8) Extent {
     const m = fontMetrics(size);
-    const len: u32 = @intCast(std.mem.len(str));
+    const len: u32 = @intCast(str.len);
     const bold_pad: u32 = @intFromBool(weight == .bold and len > 0);
     return .{
         .width = len * m.char_w + bold_pad,
@@ -107,13 +107,11 @@ const ClipStack = struct {
     }
 };
 
-fn drawGlyphRun(surf: anytype, str: [*:0]const u8, x: i32, y: i32, size: u8, fg: u32, bg: u32) void {
+fn drawGlyphRun(surf: anytype, str: []const u8, x: i32, y: i32, size: u8, fg: u32, bg: u32) void {
     const m = fontMetrics(size);
     const cw: i32 = @intCast(m.char_w);
     const ch: i32 = @intCast(m.height);
-    var idx: usize = 0;
-    while (str[idx] != 0) : (idx += 1) {
-        const c = str[idx];
+    for (str, 0..) |c, idx| {
         const gx = x + @as(i32, @intCast(idx)) * cw;
         surf.fill(.{ .x = gx, .y = y, .w = cw, .h = ch }, bg);
         if (c != ' ') {
@@ -200,23 +198,23 @@ pub const Surface = struct {
         self.clip.pop();
     }
 
-    pub fn measureText(str: [*:0]const u8, face: Face) Extent {
+    pub fn measureText(str: []const u8, face: Face) Extent {
         _ = face;
-        return measureCstr(str, .regular, 0);
+        return measureSlice(str, .regular, 0);
     }
 
-    pub fn measureTextStyle(str: [*:0]const u8, face: Face, weight: Weight, size: u8) Extent {
+    pub fn measureTextStyle(str: []const u8, face: Face, weight: Weight, size: u8) Extent {
         _ = face;
-        return measureCstr(str, weight, size);
+        return measureSlice(str, weight, size);
     }
 
-    pub fn drawText(self: *Surface, str: [*:0]const u8, x: i32, y: i32, fg: u32, bg: u32) void {
+    pub fn drawText(self: *Surface, str: []const u8, x: i32, y: i32, fg: u32, bg: u32) void {
         drawGlyphRun(self, str, x, y, 0, fg, bg);
     }
 
     pub fn drawTextStyle(
         self: *Surface,
-        str: [*:0]const u8,
+        str: []const u8,
         x: i32,
         y: i32,
         face: Face,
@@ -310,13 +308,13 @@ pub const EinkSurface = struct {
         self.clip.pop();
     }
 
-    pub fn drawText(self: *EinkSurface, str: [*:0]const u8, x: i32, y: i32, fg: u32, bg: u32) void {
+    pub fn drawText(self: *EinkSurface, str: []const u8, x: i32, y: i32, fg: u32, bg: u32) void {
         drawGlyphRun(self, str, x, y, 0, fg, bg);
     }
 
     pub fn drawTextStyle(
         self: *EinkSurface,
-        str: [*:0]const u8,
+        str: []const u8,
         x: i32,
         y: i32,
         face: Face,
@@ -339,23 +337,21 @@ pub fn paintTable(comptime Target: type, target: *Target, caps: *const overlay.C
         fn fillRect(user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void {
             cast(user).fill(.{ .x = x, .y = y, .w = w, .h = h }, color);
         }
-        fn drawText(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, fg: u32, bg: u32) void {
+        fn drawText(user: ?*anyopaque, x: i32, y: i32, str: []const u8, fg: u32, bg: u32) void {
             cast(user).drawText(str, x, y, fg, bg);
         }
-        fn textSize(_: ?*anyopaque, str: [*:0]const u8, out_w: *i32, out_h: *i32) void {
-            const ext = measureCstr(str, .regular, 0);
-            out_w.* = @intCast(ext.width);
-            out_h.* = @intCast(ext.height);
+        fn textSize(_: ?*anyopaque, str: []const u8) overlay.TextExtent {
+            const ext = measureSlice(str, .regular, 0);
+            return .{ .w = ext.width, .h = ext.height };
         }
-        fn drawTextFace(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, _: u8, fg: u32, bg: u32) void {
+        fn drawTextFace(user: ?*anyopaque, x: i32, y: i32, str: []const u8, _: u8, fg: u32, bg: u32) void {
             cast(user).drawText(str, x, y, fg, bg);
         }
-        fn textSizeFace(_: ?*anyopaque, str: [*:0]const u8, _: u8, out_w: *i32, out_h: *i32) void {
-            const ext = measureCstr(str, .regular, 0);
-            out_w.* = @intCast(ext.width);
-            out_h.* = @intCast(ext.height);
+        fn textSizeFace(_: ?*anyopaque, str: []const u8, _: u8) overlay.TextExtent {
+            const ext = measureSlice(str, .regular, 0);
+            return .{ .w = ext.width, .h = ext.height };
         }
-        fn drawTextStyle(user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void {
+        fn drawTextStyle(user: ?*anyopaque, x: i32, y: i32, str: []const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void {
             cast(user).drawTextStyle(
                 str,
                 x,
@@ -367,10 +363,9 @@ pub fn paintTable(comptime Target: type, target: *Target, caps: *const overlay.C
                 bg,
             );
         }
-        fn textSizeStyle(_: ?*anyopaque, str: [*:0]const u8, _: u8, weight: u8, size: u8, out_w: *i32, out_h: *i32) void {
-            const ext = measureCstr(str, Weight.fromRaw(weight) orelse .regular, size);
-            out_w.* = @intCast(ext.width);
-            out_h.* = @intCast(ext.height);
+        fn textSizeStyle(_: ?*anyopaque, str: []const u8, _: u8, weight: u8, size: u8) overlay.TextExtent {
+            const ext = measureSlice(str, Weight.fromRaw(weight) orelse .regular, size);
+            return .{ .w = ext.width, .h = ext.height };
         }
         fn drawLine(user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void {
             cast(user).line(x0, y0, x1, y1, color);

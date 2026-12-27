@@ -340,8 +340,7 @@ pub const TmntView = struct {
     /// Borrow signed `int8` payload slice for a validated `.i8` tensor.
     pub fn i8Slice(self: TmntView, ref: TensorRef) []const i8 {
         const u8s = self.bytes[ref.data_off .. ref.data_off + ref.data_bytes];
-        const ptr: [*]const i8 = @ptrCast(u8s.ptr);
-        return ptr[0..u8s.len];
+        return std.mem.bytesAsSlice(i8, u8s);
     }
 
     /// Alignment-safe little-endian `f32` read from a validated `.f32` tensor element index.

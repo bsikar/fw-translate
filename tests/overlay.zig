@@ -78,24 +78,20 @@ fn referenceDrawLines(
     const block_h: i32 = @intCast(breaks.len * font_px);
     var y = safe.y + @divFloor(@max(safe.h - block_h, 0), 2);
     var prev: usize = 0;
-    var zbuf: [513]u8 = undefined;
     for (breaks) |end_u16| {
         const end: usize = @intCast(end_u16);
         const line = trimAsciiWs(eng[prev..end]);
         if (line.len > 0) {
-            @memcpy(zbuf[0..line.len], line);
-            zbuf[line.len] = 0;
-            const cstr: [*:0]const u8 = @ptrCast(&zbuf);
             const ext = if (size_enum != 0)
-                gfx.Surface.measureTextStyle(cstr, .sans, .regular, size_enum)
+                gfx.Surface.measureTextStyle(line, .sans, .regular, size_enum)
             else
-                gfx.Surface.measureText(cstr, .sans);
+                gfx.Surface.measureText(line, .sans);
             const lw: i32 = @intCast(ext.width);
             const x = safe.x + @divFloor(safe.w - lw, 2);
             if (size_enum != 0) {
-                target.drawTextStyle(cstr, x, y, .sans, .regular, size_enum, style.fg_color, style.bg_color);
+                target.drawTextStyle(line, x, y, .sans, .regular, size_enum, style.fg_color, style.bg_color);
             } else {
-                target.drawText(cstr, x, y, style.fg_color, style.bg_color);
+                target.drawText(line, x, y, style.fg_color, style.bg_color);
             }
         }
         prev = end;

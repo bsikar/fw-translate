@@ -260,17 +260,17 @@ pub fn bindBatchMem(work_buf: []u8, plan: BatchPlan) Error!BatchMem {
     const needed_end = skip + words32 * 4 + plan.total_i8 + plan.total_u8;
     if (work_buf.len < needed_end) return Error.InvalidSize;
 
-    const f_base: [*]f32 = @ptrCast(@alignCast(work_buf.ptr + skip));
-    const f_pool = f_base[0..plan.total_f32];
-    const u32_off = skip + plan.total_f32 * 4;
-    const u_base: [*]u32 = @ptrCast(@alignCast(work_buf.ptr + u32_off));
-    const u_pool = u_base[0..plan.total_u32];
-    const i32_off = u32_off + plan.total_u32 * 4;
-    const i_base: [*]i32 = @ptrCast(@alignCast(work_buf.ptr + i32_off));
-    const i_pool = i_base[0..plan.total_i32];
-    const i8_off = i32_off + plan.total_i32 * 4;
-    const i8_ptr: [*]i8 = @ptrCast(work_buf.ptr + i8_off);
+    const u32_off = skip + plan.total_f32 * @sizeOf(f32);
+    const i32_off = u32_off + plan.total_u32 * @sizeOf(u32);
+    const i8_off = i32_off + plan.total_i32 * @sizeOf(i32);
     const u8_off = i8_off + plan.total_i8;
+    const f_bytes: []align(@alignOf(f32)) u8 = @alignCast(work_buf[skip..u32_off]);
+    const f_pool: []f32 = std.mem.bytesAsSlice(f32, f_bytes);
+    const u_bytes: []align(@alignOf(u32)) u8 = @alignCast(work_buf[u32_off..i32_off]);
+    const u_pool: []u32 = std.mem.bytesAsSlice(u32, u_bytes);
+    const i_bytes: []align(@alignOf(i32)) u8 = @alignCast(work_buf[i32_off..i8_off]);
+    const i_pool: []i32 = std.mem.bytesAsSlice(i32, i_bytes);
+    const i8_pool: []i8 = std.mem.bytesAsSlice(i8, work_buf[i8_off..u8_off]);
     const kv_u8_len = plan.max_lanes * plan.max_tgt;
 
     var fc: usize = 0;
@@ -305,7 +305,7 @@ pub fn bindBatchMem(work_buf: []u8, plan: BatchPlan) Error!BatchMem {
         .beam_hist = takeSlice(u32, u_pool, &uc, plan.max_lanes * plan.max_tgt),
         .hist_scratch = takeSlice(u32, u_pool, &uc, plan.beam_k * plan.max_tgt),
         .finished_toks = takeSlice(u32, u_pool, &uc, plan.batch_size * plan.max_tgt),
-        .q_tmp_batch = i8_ptr[0..plan.total_i8],
+        .q_tmp_batch = i8_pool,
         .kv_parent = work_buf[u8_off .. u8_off + kv_u8_len],
         .trace_buf = work_buf[u8_off + kv_u8_len .. u8_off + plan.total_u8],
     };

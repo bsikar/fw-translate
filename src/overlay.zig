@@ -31,6 +31,12 @@ pub const Rect = struct {
     h: i32,
 };
 
+/// Measured text dimensions in pixels.
+pub const TextExtent = struct {
+    w: u32 = 0,
+    h: u32 = 0,
+};
+
 /// Text alignment for overlay rendering.
 pub const Alignment = enum(u8) {
     left = 0,
@@ -115,14 +121,14 @@ pub const CanvasCaps = struct {
 pub const Paint = struct {
     user: ?*anyopaque,
     fill_rect: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void,
-    draw_text: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, fg: u32, bg: u32) void,
-    text_size: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, out_w: *i32, out_h: *i32) void,
-    draw_text_face: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, fg: u32, bg: u32) void = null,
-    text_size_face: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, face: u8, out_w: *i32, out_h: *i32) void = null,
-    draw_text_style: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: [*:0]const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void = null,
-    text_size_style: ?*const fn (user: ?*anyopaque, str: [*:0]const u8, face: u8, weight: u8, size: u8, out_w: *i32, out_h: *i32) void = null,
+    draw_text: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: []const u8, fg: u32, bg: u32) void,
+    text_size: ?*const fn (user: ?*anyopaque, str: []const u8) TextExtent,
+    draw_text_face: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: []const u8, face: u8, fg: u32, bg: u32) void = null,
+    text_size_face: ?*const fn (user: ?*anyopaque, str: []const u8, face: u8) TextExtent = null,
+    draw_text_style: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: []const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void = null,
+    text_size_style: ?*const fn (user: ?*anyopaque, str: []const u8, face: u8, weight: u8, size: u8) TextExtent = null,
     draw_line: ?*const fn (user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void = null,
-    blit: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, pixels: [*]const u8, stride: i32, format: u8) void = null,
+    blit: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, pixels: []const u8, stride: i32, format: u8) void = null,
     push_clip: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32) void = null,
     pop_clip: ?*const fn (user: ?*anyopaque) void = null,
     fill_rect_alpha: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) void = null,
@@ -268,52 +274,21 @@ fn measureSpan(
     face: u8,
     weight: u8,
     text: []const u8,
-) struct { w: u32, h: u32 } {
+) TextExtent {
     if (text.len == 0) return .{ .w = 0, .h = rung.line_height };
-    var total_w: u32 = 0;
-    var max_h: u32 = 0;
-    var off: usize = 0;
-    var zbuf: [129]u8 = undefined;
-    while (off < text.len) {
-        const chunk_max = @min(text.len - off, 128);
-        var chunk_len = chunk_max;
-        if (off + chunk_len < text.len) {
-            while (chunk_len > 1 and (text[off + chunk_len] & 0xC0) == 0x80) : (chunk_len -= 1) {}
-        }
-        @memcpy(zbuf[0..chunk_len], text[off .. off + chunk_len]);
-        zbuf[chunk_len] = 0;
-        const cstr: [*:0]const u8 = @ptrCast(&zbuf);
-        const dim = measureCstr(paint, rung, face, weight, cstr);
-        total_w +|= dim.w;
-        max_h = @max(max_h, dim.h);
-        off += chunk_len;
-    }
-    return .{ .w = total_w, .h = max_h };
-}
-
-fn measureCstr(
-    paint: *const Paint,
-    rung: FontRung,
-    face: u8,
-    weight: u8,
-    cstr: [*:0]const u8,
-) struct { w: u32, h: u32 } {
-    var w: i32 = 0;
-    var h: i32 = 0;
     if (rung.use_styled) {
         if (paint.text_size_style) |m| {
-            m(paint.user, cstr, face, weight, rung.size_enum, &w, &h);
-            return .{ .w = @intCast(@max(w, 0)), .h = @intCast(@max(h, 0)) };
+            return m(paint.user, text, face, weight, rung.size_enum);
         }
     }
     if (paint.text_size) |m| {
-        m(paint.user, cstr, &w, &h);
+        return m(paint.user, text);
     } else if (paint.text_size_face) |m| {
-        m(paint.user, cstr, face, &w, &h);
+        return m(paint.user, text, face);
     } else if (paint.text_size_style) |m| {
-        m(paint.user, cstr, face, weight, rung.size_enum, &w, &h);
+        return m(paint.user, text, face, weight, rung.size_enum);
     }
-    return .{ .w = @intCast(@max(w, 0)), .h = @intCast(@max(h, 0)) };
+    return .{};
 }
 
 fn drawLineSlice(
@@ -328,50 +303,18 @@ fn drawLineSlice(
     bg: u32,
 ) void {
     if (line_bytes.len == 0) return;
-    var buf: [max_line_bytes + 1]u8 = undefined;
-    var off: usize = 0;
-    var pen_x = x;
-    while (off < line_bytes.len) {
-        var chunk_len = @min(line_bytes.len - off, max_line_bytes);
-        if (off + chunk_len < line_bytes.len) {
-            while (chunk_len > 1 and (line_bytes[off + chunk_len] & 0xC0) == 0x80) : (chunk_len -= 1) {}
-        }
-        const chunk = line_bytes[off .. off + chunk_len];
-        @memcpy(buf[0..chunk_len], chunk);
-        buf[chunk_len] = 0;
-        const cstr: [*:0]const u8 = @ptrCast(&buf);
-        drawCstr(paint, rung, face, weight, pen_x, y, cstr, fg, bg);
-        if (off + chunk_len < line_bytes.len) {
-            const dim = measureCstr(paint, rung, face, weight, cstr);
-            pen_x +|= std.math.cast(i32, dim.w) orelse std.math.maxInt(i32);
-        }
-        off += chunk_len;
-    }
-}
-
-fn drawCstr(
-    paint: *const Paint,
-    rung: FontRung,
-    face: u8,
-    weight: u8,
-    x: i32,
-    y: i32,
-    cstr: [*:0]const u8,
-    fg: u32,
-    bg: u32,
-) void {
     if (rung.use_styled) {
         if (paint.draw_text_style) |draw| {
-            draw(paint.user, x, y, cstr, face, weight, rung.size_enum, fg, bg);
+            draw(paint.user, x, y, line_bytes, face, weight, rung.size_enum, fg, bg);
             return;
         }
     }
     if (paint.draw_text) |draw| {
-        draw(paint.user, x, y, cstr, fg, bg);
+        draw(paint.user, x, y, line_bytes, fg, bg);
     } else if (paint.draw_text_face) |draw| {
-        draw(paint.user, x, y, cstr, face, fg, bg);
+        draw(paint.user, x, y, line_bytes, face, fg, bg);
     } else if (paint.draw_text_style) |draw| {
-        draw(paint.user, x, y, cstr, face, weight, rung.size_enum, fg, bg);
+        draw(paint.user, x, y, line_bytes, face, weight, rung.size_enum, fg, bg);
     }
 }
 
@@ -390,11 +333,11 @@ fn collectRungs(
     out: *[candidate_sizes.len + 1]FontRung,
 ) usize {
     var count: usize = 0;
-    const probe: [*:0]const u8 = "Mg";
+    const probe: []const u8 = "Mg";
     if (paint.text_size_style != null and paint.draw_text_style != null) {
         for (candidate_sizes) |sz| {
             const r = FontRung{ .size_enum = @backingInt(sz), .use_styled = true, .line_height = 0 };
-            const h = measureCstr(paint, r, face, weight, probe).h;
+            const h = measureSpan(paint, r, face, weight, probe).h;
             if (h == 0 or h > std.math.maxInt(u16)) continue;
             const h16: u16 = @intCast(h);
             var dup = false;
@@ -412,7 +355,7 @@ fn collectRungs(
     }
     if (paint.text_size != null and paint.draw_text != null) {
         const r = FontRung{ .size_enum = 0, .use_styled = false, .line_height = 0 };
-        const h = measureCstr(paint, r, face, weight, probe).h;
+        const h = measureSpan(paint, r, face, weight, probe).h;
         if (h > 0 and h <= std.math.maxInt(u16)) {
             const h16: u16 = @intCast(h);
             var smaller = count == 0;
@@ -435,7 +378,7 @@ fn collectRungs(
             .use_styled = fallback_styled,
             .line_height = 0,
         };
-        const h = @max(measureCstr(paint, probe_rung, face, weight, probe).h, 1);
+        const h = @max(measureSpan(paint, probe_rung, face, weight, probe).h, 1);
         out[0] = .{
             .size_enum = probe_rung.size_enum,
             .use_styled = fallback_styled,

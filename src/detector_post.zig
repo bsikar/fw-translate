@@ -686,9 +686,10 @@ fn alignUp4(v: usize) usize {
 }
 
 fn sliceTyped(comptime T: type, buf: []u8, offset: usize, byte_len: usize, count: usize) []T {
-    const raw: [*]align(4) u8 = @alignCast(buf[offset .. offset + byte_len].ptr);
-    const typed: [*]T = @ptrCast(raw);
-    return typed[0..count];
+    const needed = count * @sizeOf(T);
+    std.debug.assert(needed <= byte_len);
+    const raw: []align(@alignOf(T)) u8 = @alignCast(buf[offset .. offset + needed]);
+    return std.mem.bytesAsSlice(T, raw);
 }
 
 fn checkedAdd(a: usize, b: usize) Error!usize {
