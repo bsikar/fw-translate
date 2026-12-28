@@ -8,6 +8,7 @@ const std = @import("std");
 const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
 const lang_mod = @import("lang.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 pub const OcrModel = lang_mod.OcrModel;
@@ -57,11 +58,10 @@ pub const CharsetHeader = struct {
 pub const DecodeCfg = struct {
     time_steps: u32 = 0,
     class_stride: u32 = 0,
-    score_mode: u8 = 0,
+    score_mode: ScoreMode = .logits,
     decode_flags: u8 = 0,
     low_confidence_thresh_bps: u16 = default_low_conf_bps,
-    expected_ocr_model: u8 = 0,
-    reserved: [3]u8 = .{ 0, 0, 0 },
+    expected_ocr_model: OcrModel = .none,
 };
 
 /// Greedy CTC decoding summary and confidence metrics.
@@ -72,8 +72,7 @@ pub const DecodeResult = struct {
     unk_count: u32 = 0,
     confidence_bps: u16 = 0,
     min_token_confidence_bps: u16 = 0,
-    low_confidence: u8 = 0,
-    reserved: [3]u8 = .{ 0, 0, 0 },
+    low_confidence: bool = false,
 };
 
 /// Input options for `writeCharset()`.
@@ -472,7 +471,7 @@ fn decodeGeneric(
     else
         0;
     const min_conf_bps: u16 = if (emitted_tokens > 0) probToBps(min_peak_prob) else 0;
-    const is_low: u8 = if (emitted_tokens == 0 or conf_bps < valid.low_thresh_bps) 1 else 0;
+    const is_low = emitted_tokens == 0 or conf_bps < valid.low_thresh_bps;
 
     return .{
         .text_bytes = @intCast(cursor),
@@ -482,21 +481,16 @@ fn decodeGeneric(
         .confidence_bps = conf_bps,
         .min_token_confidence_bps = min_conf_bps,
         .low_confidence = is_low,
-        .reserved = .{ 0, 0, 0 },
     };
 }
 
 fn validateDecodeArgs(charset: CharsetView, elem_count: usize, cfg: DecodeCfg) Error!ValidDecode {
     if (cfg.time_steps == 0) return Error.InvalidArg;
-    if (cfg.reserved[0] != 0 or cfg.reserved[1] != 0 or cfg.reserved[2] != 0) {
-        return Error.InvalidArg;
-    }
-    const mode = ScoreMode.fromRaw(cfg.score_mode) orelse return Error.InvalidArg;
+    const mode = cfg.score_mode;
     if ((cfg.decode_flags & ~flag_valid_mask) != 0) return Error.InvalidArg;
     if (cfg.low_confidence_thresh_bps > max_conf_bps) return Error.InvalidArg;
-    if (cfg.expected_ocr_model != 0) {
-        _ = parseScriptOcrModel(cfg.expected_ocr_model) orelse return Error.InvalidArg;
-        if (cfg.expected_ocr_model != charset.header.ocr_model) return Error.ValidationFailed;
+    if (cfg.expected_ocr_model != .none) {
+        if (@backingInt(cfg.expected_ocr_model) != charset.header.ocr_model) return Error.ValidationFailed;
     }
 
     const class_count: usize = @intCast(charset.header.class_count);
@@ -551,22 +545,7 @@ fn parseScriptOcrModel(raw: u8) ?OcrModel {
 }
 
 /// Pure IEEE-754 `exp(d)` for `d <= 0.0` avoiding external `libm` calls on bare-metal targets.
-pub fn expNegF32(d: f32) f32 {
-    if (std.math.isNan(d)) return 0.0;
-    if (d >= 0.0) return 1.0;
-    if (d <= -87.3) return 0.0;
-    const log2_e: f32 = 1.4426950408889634;
-    const ln2_hi: f32 = 0.693145751953125;
-    const ln2_lo: f32 = 1.4286067653301870e-6;
-    const z: f32 = d * log2_e;
-    const k: i32 = @intFromFloat(z - 0.5);
-    const kf: f32 = @floatFromInt(k);
-    const r: f32 = (d - kf * ln2_hi) - kf * ln2_lo;
-    const poly: f32 = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))))));
-    const exp_bits: i32 = std.math.clamp(k + 127, 1, 254);
-    const scale: f32 = @bitCast(@as(u32, @intCast(exp_bits)) << 23);
-    return scale * poly;
-}
+pub const expNegF32 = util.expNegF32;
 
 fn probToBps(prob: f32) u16 {
     const clamped = std.math.clamp(prob, @as(f32, 0.0), @as(f32, 1.0));
@@ -578,26 +557,9 @@ fn probToBps(prob: f32) u16 {
     return @intFromFloat(scaled);
 }
 
-fn checkedAdd(a: usize, b: usize) Error!usize {
-    return std.math.add(usize, a, b) catch Error.InvalidSize;
-}
-
-fn checkedMul(a: usize, b: usize) Error!usize {
-    return std.math.mul(usize, a, b) catch Error.InvalidSize;
-}
-
-fn readU16(buf: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, buf[off..][0..2], .little);
-}
-
-fn readU32(buf: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, buf[off..][0..4], .little);
-}
-
-fn writeU16(buf: []u8, off: usize, v: u16) void {
-    std.mem.writeInt(u16, buf[off..][0..2], v, .little);
-}
-
-fn writeU32(buf: []u8, off: usize, v: u32) void {
-    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
-}
+const checkedAdd = util.checkedAddSize;
+const checkedMul = util.checkedMulSize;
+const readU16 = util.readU16;
+const readU32 = util.readU32;
+const writeU16 = util.writeU16;
+const writeU32 = util.writeU32;

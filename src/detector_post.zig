@@ -8,6 +8,8 @@
 const std = @import("std");
 const err_mod = @import("err.zig");
 const grp = @import("detector_group.zig");
+const sidecar = @import("sidecar.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -39,7 +41,7 @@ pub const ReadingOrder = enum(u8) {
     }
 };
 
-/// layout .
+/// Detected text line bounding box and reading-order metadata.
 pub const DetLine = struct {
     x: u16 = 0,
     y: u16 = 0,
@@ -47,12 +49,12 @@ pub const DetLine = struct {
     h: u16 = 0,
     bubble_index: u16 = 0,
     confidence_bps: u16 = 0,
-    text_orientation: u8 = 0,
+    text_orientation: sidecar.TextOrientation = .horizontal,
     flags: u8 = 0,
     order_in_bubble: u16 = 0,
 };
 
-/// layout .
+/// Grouped speech or narration bubble bounding box and line range.
 pub const DetBubble = struct {
     x: u16 = 0,
     y: u16 = 0,
@@ -62,13 +64,12 @@ pub const DetBubble = struct {
     confidence_bps: u16 = 0,
     first_line: u16 = 0,
     line_count: u16 = 0,
-    shape: u8 = 0,
-    text_orientation: u8 = 0,
+    shape: sidecar.Shape = .rect,
+    text_orientation: sidecar.TextOrientation = .horizontal,
     flags: u8 = 0,
-    reserved: u8 = 0,
 };
 
-/// layout .
+/// Detector post-processing thresholds, grouping heuristics, and reading order.
 pub const DetCfg = struct {
     map_width: u16 = 0,
     map_height: u16 = 0,
@@ -83,13 +84,12 @@ pub const DetCfg = struct {
     group_gap_pct: u16 = def_gap_pct,
     furigana_max_ratio_pct: u16 = def_furi_pct,
     furigana_max_gap_pct: u16 = def_fgap_pct,
-    reading_order: u8 = 0,
+    reading_order: ReadingOrder = .manga_rtl,
     flags: u8 = flag_drop_furigana,
     max_components: u16 = 0,
-    reserved: [2]u8 = .{ 0, 0 },
 };
 
-/// layout .
+/// Component, furigana, line, and bubble counts produced by post-processing.
 pub const DetSummary = struct {
     raw_components: u32 = 0,
     dropped_furigana: u32 = 0,
@@ -547,10 +547,9 @@ fn validateCfg(
     if (cfg.box_pad_pct > 100 or cfg.group_gap_pct > 1000) return Error.InvalidArg;
     if (cfg.furigana_max_ratio_pct == 0 or cfg.furigana_max_ratio_pct >= 100) return Error.InvalidArg;
     if (cfg.furigana_max_gap_pct > 500) return Error.InvalidArg;
-    const order = ReadingOrder.fromRaw(cfg.reading_order) orelse return Error.InvalidArg;
+    const order = cfg.reading_order;
     if ((cfg.flags & ~flag_valid_mask) != 0) return Error.InvalidArg;
     if (cfg.max_components > max_comps) return Error.InvalidArg;
-    if (cfg.reserved[0] != 0 or cfg.reserved[1] != 0) return Error.InvalidArg;
 
     const elem_stride: usize = if (cfg.elem_stride == 0) 1 else @intCast(cfg.elem_stride);
     const map_w: usize = @intCast(cfg.map_width);
@@ -626,16 +625,16 @@ fn scaleComponentBox(acc: CompAccum, cfg: DetCfg) CompBox {
         .w = w_px,
         .h = h_px,
         .conf_bps = conf,
-        .orient = 0,
+        .orient = .horizontal,
         .dropped = false,
         .group_root = 0,
-        .contour_idx = std.math.maxInt(u16),
+        .contour_idx = null,
     };
 }
 
-fn inferBoxOrient(b: CompBox, order: ReadingOrder) u8 {
-    if (order == .manga_rtl and @as(u32, b.h) * 5 > @as(u32, b.w) * 6) return 1; // Vertical RL
-    return 0; // Horizontal
+fn inferBoxOrient(b: CompBox, order: ReadingOrder) sidecar.TextOrientation {
+    if (order == .manga_rtl and @as(u32, b.h) * 5 > @as(u32, b.w) * 6) return .vertical_rl;
+    return .horizontal;
 }
 
 fn findRoot(pool: []CompAccum, start: u16) u16 {
@@ -681,9 +680,7 @@ fn floatToBps(val: f32) u16 {
     return @intFromFloat(scaled);
 }
 
-fn alignUp4(v: usize) usize {
-    return (v + 3) & ~@as(usize, 3);
-}
+const alignUp4 = util.alignUp4;
 
 fn sliceTyped(comptime T: type, buf: []u8, offset: usize, byte_len: usize, count: usize) []T {
     const needed = count * @sizeOf(T);
@@ -692,10 +689,5 @@ fn sliceTyped(comptime T: type, buf: []u8, offset: usize, byte_len: usize, count
     return std.mem.bytesAsSlice(T, raw);
 }
 
-fn checkedAdd(a: usize, b: usize) Error!usize {
-    return std.math.add(usize, a, b) catch Error.InvalidSize;
-}
-
-fn checkedMul(a: usize, b: usize) Error!usize {
-    return std.math.mul(usize, a, b) catch Error.InvalidSize;
-}
+const checkedAdd = util.checkedAddSize;
+const checkedMul = util.checkedMulSize;

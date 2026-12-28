@@ -95,10 +95,10 @@ fn evalPageDet(
     defer allocator.free(work_buf);
     @memset(work_buf, 0);
 
-    const reading_order: u8 = if (std.mem.eql(u8, page.layout, "manga_rtl"))
-        @backingInt(det_mod.ReadingOrder.manga_rtl)
+    const reading_order: det_mod.ReadingOrder = if (std.mem.eql(u8, page.layout, "manga_rtl"))
+        .manga_rtl
     else
-        @backingInt(det_mod.ReadingOrder.webtoon_ttb);
+        .webtoon_ttb;
 
     const cfg = det_mod.DetCfg{
         .map_width = page.det_map_width,
@@ -111,8 +111,8 @@ fn evalPageDet(
         .max_components = max_comps,
     };
 
-    var lines: [max_comps]det_mod.DetLine = @splat(std.mem.zeroes(det_mod.DetLine));
-    var bubbles: [max_comps]det_mod.DetBubble = @splat(std.mem.zeroes(det_mod.DetBubble));
+    var lines: [max_comps]det_mod.DetLine = @splat(.{});
+    var bubbles: [max_comps]det_mod.DetBubble = @splat(.{});
 
     const summary = switch (mode) {
         .float_ref => det_mod.postProcessF32(
@@ -172,7 +172,7 @@ fn evalBubbleOcrAndNmt(
 
     const ctc_cfg = ctc_mod.DecodeCfg{
         .time_steps = ocr_case.time_steps,
-        .expected_ocr_model = expected_ocr,
+        .expected_ocr_model = @fromBackingInt(@intCast(expected_ocr)),
     };
     var ocr_utf8: [512]u8 = undefined;
 

@@ -5,6 +5,7 @@
 //! offline manga/comic translation runtime (`ja`/`zh`/`ko` -> `en`).
 
 pub const err = @import("err.zig");
+pub const util = @import("util.zig");
 pub const crc32 = @import("crc32.zig");
 pub const sidecar = @import("sidecar.zig");
 pub const lang = @import("lang.zig");
@@ -58,6 +59,7 @@ pub const MarianBatchStats = marian_batch_plan.MarianBatchStats;
 
 comptime {
     _ = err;
+    _ = util;
     _ = crc32;
     _ = sidecar;
     _ = lang;

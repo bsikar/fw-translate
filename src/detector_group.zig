@@ -5,6 +5,7 @@
 //! sorting shared by `detector_post.zig`.
 
 const std = @import("std");
+const sidecar = @import("sidecar.zig");
 
 /// Scaled candidate text line or bubble contour bounding box.
 pub const CompBox = struct {
@@ -13,10 +14,10 @@ pub const CompBox = struct {
     w: u16,
     h: u16,
     conf_bps: u16,
-    orient: u8,
+    orient: sidecar.TextOrientation,
     dropped: bool,
     group_root: u16,
-    contour_idx: u16,
+    contour_idx: ?u16,
 };
 
 /// Grouping accumulator for one candidate speech bubble.
@@ -141,7 +142,7 @@ pub fn groupIntoBubbles(
                 .line_count = 0,
                 .vert_votes = 0,
                 .horiz_votes = 0,
-                .from_bubble_map = b.contour_idx != std.math.maxInt(u16),
+                .from_bubble_map = b.contour_idx != null,
                 .first_line = 0,
                 .reading_order = 0,
             };
@@ -163,10 +164,10 @@ pub fn groupIntoBubbles(
         if (b.y + b.h > acc.y1) acc.y1 = b.y + b.h;
         acc.conf_sum += b.conf_bps;
         acc.line_count += 1;
-        if (b.orient == 0) acc.horiz_votes += 1 else acc.vert_votes += 1;
+        if (b.orient == .horizontal) acc.horiz_votes += 1 else acc.vert_votes += 1;
 
-        if (b.contour_idx != std.math.maxInt(u16)) {
-            const c = contours[b.contour_idx];
+        if (b.contour_idx) |cidx| {
+            const c = contours[cidx];
             if (c.x < acc.x) acc.x = c.x;
             if (c.y < acc.y) acc.y = c.y;
             if (c.x + c.w > acc.x1) acc.x1 = c.x + c.w;
@@ -245,7 +246,7 @@ pub fn sortAndMaterialize(
     var line_cursor: usize = 0;
     for (order_idx[0..nb], 0..) |orig_bi, r_order| {
         const acc = &bubbles[orig_bi];
-        const b_orient: u8 = if (acc.vert_votes > acc.horiz_votes) @as(u8, 1) else @as(u8, 0);
+        const b_orient: sidecar.TextOrientation = if (acc.vert_votes > acc.horiz_votes) .vertical_rl else .horizontal;
 
         const group_start = line_cursor;
         for (active_lines) |li| {
@@ -268,9 +269,9 @@ pub fn sortAndMaterialize(
 
         const bub_lines = out_lines[group_start..line_cursor];
         const LineSortCtx = struct {
-            orient: u8,
+            orient: sidecar.TextOrientation,
             fn lessFn(lctx: @This(), a: DetLine, b: DetLine) bool {
-                if (lctx.orient == 1) {
+                if (lctx.orient != .horizontal) {
                     const x_ov = axisOverlap(a.x, a.w, b.x, b.w);
                     const min_w = @min(@as(u32, a.w), b.w);
                     if (x_ov * 3 < min_w) return (@as(u32, a.x) + @as(u32, a.w)) > (@as(u32, b.x) + @as(u32, b.w));
@@ -297,10 +298,9 @@ pub fn sortAndMaterialize(
             .confidence_bps = mean_conf,
             .first_line = @intCast(group_start),
             .line_count = @intCast(line_cursor - group_start),
-            .shape = if (acc.from_bubble_map) 1 else 0,
+            .shape = if (acc.from_bubble_map) .ellipse else .rect,
             .text_orientation = b_orient,
-            .flags = if (acc.from_bubble_map) 1 else 0,
-            .reserved = 0,
+            .flags = @intFromBool(acc.from_bubble_map),
         };
     }
 }
@@ -308,12 +308,12 @@ pub fn sortAndMaterialize(
 fn assignContourIds(boxes: []CompBox, active_lines: []const u16, contours: []const CompBox) void {
     for (active_lines) |li| {
         var b = &boxes[li];
-        b.contour_idx = std.math.maxInt(u16);
+        b.contour_idx = null;
         if (contours.len == 0) continue;
 
         const cx = @as(u32, b.x) + @as(u32, b.w) / 2;
         const cy = @as(u32, b.y) + @as(u32, b.h) / 2;
-        var best_idx: usize = std.math.maxInt(usize);
+        var best_idx: ?usize = null;
         var best_ov: u32 = 0;
 
         for (contours, 0..) |c, ci| {
@@ -328,17 +328,19 @@ fn assignContourIds(boxes: []CompBox, active_lines: []const u16, contours: []con
                 }
             }
         }
-        if (best_idx < std.math.maxInt(u16)) {
-            b.contour_idx = @intCast(best_idx);
+        if (best_idx) |idx| {
+            if (idx <= std.math.maxInt(u16)) {
+                b.contour_idx = @intCast(idx);
+            }
         }
     }
 }
 
 fn shouldMergeLines(bi: CompBox, minor_i: u32, bj: CompBox, group_gap_pct: u16) bool {
-    if (bi.contour_idx != std.math.maxInt(u16) and bi.contour_idx == bj.contour_idx) {
+    if (bi.contour_idx != null and bi.contour_idx == bj.contour_idx) {
         return true;
     }
-    if (bi.contour_idx != std.math.maxInt(u16) or bj.contour_idx != std.math.maxInt(u16)) {
+    if (bi.contour_idx != null or bj.contour_idx != null) {
         return false;
     }
 
@@ -351,11 +353,11 @@ fn shouldMergeLines(bi: CompBox, minor_i: u32, bj: CompBox, group_gap_pct: u16) 
     const x_ov = axisOverlap(bi.x, bi.w, bj.x, bj.w);
 
     // Group sibling parallel columns for vertical text, or stacked rows for horizontal text.
-    if (bi.orient != 0 and bj.orient != 0) {
+    if (bi.orient != .horizontal and bj.orient != .horizontal) {
         if (y_ov > 0 and xg <= max_gap) return true;
         return x_ov > 0 and yg <= minor_avg / 2;
     }
-    if (bi.orient == 0 and bj.orient == 0) {
+    if (bi.orient == .horizontal and bj.orient == .horizontal) {
         if (x_ov > 0 and yg <= max_gap) return true;
         return y_ov > 0 and xg <= minor_avg / 2;
     }

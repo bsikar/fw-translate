@@ -10,6 +10,7 @@ const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
 const glossary = @import("glossary.zig");
 const sidecar = @import("sidecar.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -91,12 +92,12 @@ pub const ChapterState = enum(u8) {
     paused = 3,
 };
 
-/// power and foreground contention sample.
+/// Power and foreground contention sample.
 pub const EnvState = struct {
     battery_pct: u8 = 100,
-    charging: u8 = 0,
-    reader_active: u8 = 0,
-    display_busy: u8 = 0,
+    charging: bool = false,
+    reader_active: bool = false,
+    display_busy: bool = false,
 };
 
 /// OCR page-detector output item.
@@ -105,8 +106,8 @@ pub const OcrBubble = struct {
     y: u16,
     w: u16,
     h: u16,
-    shape: u8,
-    text_orientation: u8,
+    shape: sidecar.Shape,
+    text_orientation: sidecar.TextOrientation,
     corner_radius: u16,
     reading_order: u16,
     ocr_confidence_bps: u16,
@@ -114,13 +115,13 @@ pub const OcrBubble = struct {
     source_len: u32,
 };
 
-/// byte span within flat batch translation buffers.
+/// Byte span within flat batch translation buffers.
 pub const Span = struct {
     off: u32 = 0,
     len: u32 = 0,
 };
 
-/// observable scheduler snapshot.
+/// Observable scheduler snapshot.
 pub const Status = struct {
     active_title_id: u32 = 0,
     active_chapter_order: u32 = 0,
@@ -130,12 +131,11 @@ pub const Status = struct {
     pages_ocr_done: u16 = 0,
     pages_translated_done: u16 = 0,
     last_error: ?Error = null,
-    state: u8 = @backingInt(State.idle),
-    stage: u8 = @backingInt(Stage.none),
-    pause_reason: u8 = @backingInt(PauseReason.none),
-    resolved_lang: u8 = @backingInt(sidecar.Language.unknown),
-    has_active: u8 = 0,
-    reserved0: [5]u8 = .{ 0, 0, 0, 0, 0 },
+    state: State = .idle,
+    stage: Stage = .none,
+    pause_reason: PauseReason = .none,
+    resolved_lang: sidecar.Language = .unknown,
+    has_active: bool = false,
 };
 
 /// Validate detected OCR bubbles for one page before appending to active state.
@@ -145,8 +145,6 @@ pub fn validateOcrBubbles(items: []const OcrBubble, text_buf: []const u8, pw: u1
     for (items) |b| {
         if (b.w == 0 or b.h == 0) return Error.ValidationFailed;
         if (@as(u32, b.x) + b.w > pw or @as(u32, b.y) + b.h > ph) return Error.ValidationFailed;
-        if (sidecar.Shape.fromRaw(b.shape) == null) return Error.InvalidArg;
-        if (sidecar.TextOrientation.fromRaw(b.text_orientation) == null) return Error.InvalidArg;
         if (b.ocr_confidence_bps > sidecar.max_confidence_bps) return Error.ValidationFailed;
         if (items.len > 64) return Error.InvalidSize;
         if (b.reading_order >= items.len) return Error.ValidationFailed;
@@ -162,7 +160,7 @@ pub fn validateOcrBubbles(items: []const OcrBubble, text_buf: []const u8, pw: u1
     return extra_pool;
 }
 
-/// chapter descriptor.
+/// Chapter descriptor.
 pub const ChapterSpec = struct {
     sidecar_key: sidecar.SidecarKey = .{
         .chapter_hash = @splat(0),
@@ -176,10 +174,9 @@ pub const ChapterSpec = struct {
     title_id: u32 = 0,
     chapter_order: u32 = 0,
     page_count: u16 = 0,
-    lang_hint: u8 = 0,
-    unread: u8 = 0,
-    trigger: u8 = 0,
-    reserved0: [3]u8 = .{ 0, 0, 0 },
+    lang_hint: sidecar.Language = .unknown,
+    unread: bool = false,
+    trigger: Trigger = .mdl_download,
 };
 
 /// Immutable view over active workspace state to persist into `TRJC`.
@@ -197,18 +194,8 @@ pub const SerializeInput = struct {
     tgl1_bytes: []const u8,
 };
 
-/// Mutable target buffers filled atomically when restoring a `TRJC` checkpoint.
+/// Caller-owned target slices filled atomically when restoring a `TRJC` checkpoint.
 pub const RestoreTarget = struct {
-    chapter: *ChapterSpec,
-    stage: *Stage,
-    resolved_lang: *sidecar.Language,
-    checkpoint_seq: *u32,
-    pages_ocr_done: *u16,
-    pages_translated_done: *u16,
-    bubble_count: *u16,
-    line_break_count: *u32,
-    text_pool_bytes: *u32,
-    tgl1_len: *u32,
     pages: []sidecar.PageEntry,
     bubbles: []sidecar.BubbleRecord,
     line_breaks: []u16,
@@ -216,13 +203,23 @@ pub const RestoreTarget = struct {
     tgl1_bytes: []u8,
 };
 
+/// Restored scalar metadata returned by `restoreCheckpoint`.
+pub const RestoredMeta = struct {
+    chapter: ChapterSpec,
+    stage: Stage,
+    resolved_lang: sidecar.Language,
+    checkpoint_seq: u32,
+    pages_ocr_done: u16,
+    pages_translated_done: u16,
+    bubble_count: u16,
+    line_break_count: u32,
+    text_pool_bytes: u32,
+    tgl1_len: u32,
+};
+
 /// Validate a chapter descriptor for enqueueing or checkpoint loading.
 pub fn validateChapterSpec(spec: *const ChapterSpec) Error!void {
     if (spec.page_count == 0 or spec.page_count > max_pages) return Error.InvalidSize;
-    if (sidecar.Language.fromRaw(spec.lang_hint) == null) return Error.InvalidArg;
-    if (spec.unread > 1) return Error.InvalidArg;
-    if (Trigger.fromRaw(spec.trigger) == null) return Error.InvalidArg;
-    if (!allZero(&spec.reserved0)) return Error.InvalidArg;
     try validateSidecarKey(&spec.sidecar_key);
 }
 
@@ -299,7 +296,7 @@ pub fn serializeCheckpoint(input: SerializeInput, out_buf: []u8) Error!usize {
 }
 
 /// Validate a `TRJC` checkpoint blob strictly before populating `dst` atomically.
-pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!void {
+pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMeta {
     const min_bytes = ckpt_header_bytes + chapter_spec_bytes + 8;
     if (bytes.len < min_bytes) return Error.InvalidSize;
     if (readU32Le(bytes[0..4]) != ckpt_magic) return Error.InvalidArg;
@@ -318,7 +315,7 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!void {
     const break_count = readU32Le(bytes[24..28]);
     const pool_bytes = readU32Le(bytes[28..32]);
 
-    const chapter = decodeChapterSpec(bytes[ckpt_header_bytes..][0..chapter_spec_bytes]);
+    const chapter = try decodeChapterSpec(bytes[ckpt_header_bytes..][0..chapter_spec_bytes]);
     try validateChapterSpec(&chapter);
 
     var cursor: usize = ckpt_header_bytes + chapter_spec_bytes;
@@ -394,16 +391,18 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!void {
     if (pool_bytes > 0) @memcpy(dst.text_pool[0..@intCast(pool_bytes)], pool_slice);
     if (tgl_len > 0) @memcpy(dst.tgl1_bytes[0..@intCast(tgl_len)], tgl_slice);
 
-    dst.chapter.* = chapter;
-    dst.stage.* = stage;
-    dst.resolved_lang.* = resolved_lang;
-    dst.checkpoint_seq.* = seq;
-    dst.pages_ocr_done.* = pages_ocr_done;
-    dst.pages_translated_done.* = pages_tr_done;
-    dst.bubble_count.* = bubble_count;
-    dst.line_break_count.* = break_count;
-    dst.text_pool_bytes.* = pool_bytes;
-    dst.tgl1_len.* = tgl_len;
+    return .{
+        .chapter = chapter,
+        .stage = stage,
+        .resolved_lang = resolved_lang,
+        .checkpoint_seq = seq,
+        .pages_ocr_done = pages_ocr_done,
+        .pages_translated_done = pages_tr_done,
+        .bubble_count = bubble_count,
+        .line_break_count = break_count,
+        .text_pool_bytes = pool_bytes,
+        .tgl1_len = tgl_len,
+    };
 }
 
 fn validateWireTables(
@@ -496,13 +495,17 @@ fn encodeChapterSpec(dst: *[chapter_spec_bytes]u8, s: *const ChapterSpec) void {
     writeU32Le(dst[52..56], s.title_id);
     writeU32Le(dst[56..60], s.chapter_order);
     writeU16Le(dst[60..62], s.page_count);
-    dst[62] = s.lang_hint;
-    dst[63] = s.unread;
-    dst[64] = s.trigger;
-    dst[65..68].* = s.reserved0;
+    dst[62] = @backingInt(s.lang_hint);
+    dst[63] = @intFromBool(s.unread);
+    dst[64] = @backingInt(s.trigger);
+    dst[65..68].* = .{ 0, 0, 0 };
 }
 
-fn decodeChapterSpec(src: *const [chapter_spec_bytes]u8) ChapterSpec {
+fn decodeChapterSpec(src: *const [chapter_spec_bytes]u8) Error!ChapterSpec {
+    if (!allZero(src[65..68])) return Error.InvalidArg;
+    if (src[63] > 1) return Error.InvalidArg;
+    const lang_hint = sidecar.Language.fromRaw(src[62]) orelse return Error.InvalidArg;
+    const trigger = Trigger.fromRaw(src[64]) orelse return Error.InvalidArg;
     return .{
         .sidecar_key = .{
             .chapter_hash = src[0..32].*,
@@ -516,10 +519,9 @@ fn decodeChapterSpec(src: *const [chapter_spec_bytes]u8) ChapterSpec {
         .title_id = readU32Le(src[52..56]),
         .chapter_order = readU32Le(src[56..60]),
         .page_count = readU16Le(src[60..62]),
-        .lang_hint = src[62],
-        .unread = src[63],
-        .trigger = src[64],
-        .reserved0 = src[65..68].*,
+        .lang_hint = lang_hint,
+        .unread = src[63] != 0,
+        .trigger = trigger,
     };
 }
 
@@ -585,25 +587,8 @@ fn decodeBubbleRecord(src: *const [sidecar.bubble_bytes]u8) sidecar.BubbleRecord
     };
 }
 
-pub fn allZero(bytes: []const u8) bool {
-    for (bytes) |b| {
-        if (b != 0) return false;
-    }
-    return true;
-}
-
-fn writeU16Le(dst: *[2]u8, v: u16) void {
-    std.mem.writeInt(u16, dst, v, .little);
-}
-
-fn writeU32Le(dst: *[4]u8, v: u32) void {
-    std.mem.writeInt(u32, dst, v, .little);
-}
-
-fn readU16Le(src: *const [2]u8) u16 {
-    return std.mem.readInt(u16, src, .little);
-}
-
-fn readU32Le(src: *const [4]u8) u32 {
-    return std.mem.readInt(u32, src, .little);
-}
+pub const allZero = util.allZero;
+const writeU16Le = util.writeU16Le;
+const writeU32Le = util.writeU32Le;
+const readU16Le = util.readU16Le;
+const readU32Le = util.readU32Le;

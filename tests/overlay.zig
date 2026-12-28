@@ -13,8 +13,6 @@ const gfx = @import("test_surface.zig");
 comptime {
     if (@sizeOf(overlay.Rect) != 16) @compileError("Rect size mismatch");
     if (@sizeOf(overlay.CanvasCaps) != 8) @compileError("CanvasCaps size mismatch");
-    if (@sizeOf(overlay.Paint) != 14 * @sizeOf(usize)) @compileError("Paint size mismatch");
-    if (@alignOf(overlay.Paint) != @alignOf(usize)) @compileError("Paint align mismatch");
 }
 
 fn drawMangaPageArt(surf: anytype, w: i32, h: i32) void {
@@ -62,7 +60,7 @@ fn referenceDrawLines(
     paint: *const overlay.Paint,
     spec: overlay.BubbleSpec,
     style: overlay.Style,
-    size_enum: u8,
+    size_enum: overlay.TextSize,
     font_px: u16,
     eng: []const u8,
     breaks: []const u16,
@@ -72,7 +70,7 @@ fn referenceDrawLines(
     target.pushClip(.{ .x = damage.x, .y = damage.y, .w = damage.w, .h = damage.h });
     defer target.popClip();
 
-    overlay.fillShapeMask(paint, damage, sidecar.Shape.fromRaw(spec.shape).?, spec.corner_radius, style.bg_color);
+    overlay.fillShapeMask(paint, damage, spec.shape, spec.corner_radius, style.bg_color);
     if (eng.len == 0) return;
 
     const block_h: i32 = @intCast(breaks.len * font_px);
@@ -82,14 +80,14 @@ fn referenceDrawLines(
         const end: usize = @intCast(end_u16);
         const line = trimAsciiWs(eng[prev..end]);
         if (line.len > 0) {
-            const ext = if (size_enum != 0)
-                gfx.Surface.measureTextStyle(line, .sans, .regular, size_enum)
+            const ext = if (size_enum != .default)
+                gfx.Surface.measureTextStyle(line, .sans, .regular, @backingInt(size_enum))
             else
                 gfx.Surface.measureText(line, .sans);
             const lw: i32 = @intCast(ext.width);
             const x = safe.x + @divFloor(safe.w - lw, 2);
-            if (size_enum != 0) {
-                target.drawTextStyle(line, x, y, .sans, .regular, size_enum, style.fg_color, style.bg_color);
+            if (size_enum != .default) {
+                target.drawTextStyle(line, x, y, .sans, .regular, @backingInt(size_enum), style.fg_color, style.bg_color);
             } else {
                 target.drawText(line, x, y, style.fg_color, style.bg_color);
             }
@@ -108,19 +106,19 @@ test "fitText selects largest fitting font across wide, medium, and tall-narrow 
     var breaks: [overlay.max_lines]u16 = undefined;
     const big = try overlay.fitText(
         &paint,
-        .{ .x = 0, .y = 0, .w = 340, .h = 200, .shape = @backingInt(sidecar.Shape.rect) },
+        .{ .x = 0, .y = 0, .w = 340, .h = 200, .shape = .rect },
         style,
         "RUN!",
         &breaks,
     );
-    try std.testing.expectEqual(@as(u8, @backingInt(overlay.TextSize.title_68)), big.size_enum);
+    try std.testing.expectEqual(overlay.TextSize.title_68, big.size_enum);
     try std.testing.expectEqual(@as(u16, 81), big.font_size_px);
     try std.testing.expectEqual(@as(u16, 1), big.line_count);
     try std.testing.expectEqual(@as(u8, 0), big.fit_flags);
 
     const medium = try overlay.fitText(
         &paint,
-        .{ .x = 0, .y = 0, .w = 210, .h = 110, .shape = @backingInt(sidecar.Shape.rounded_rect), .corner_radius = 12 },
+        .{ .x = 0, .y = 0, .w = 210, .h = 110, .shape = .rounded_rect, .corner_radius = 12 },
         style,
         "Wait until morning comes.",
         &breaks,
@@ -139,15 +137,15 @@ test "fitText selects largest fitting font across wide, medium, and tall-narrow 
             .y = 20,
             .w = 72,
             .h = 220,
-            .shape = @backingInt(sidecar.Shape.ellipse),
-            .text_orientation = @backingInt(sidecar.TextOrientation.vertical_rl),
+            .shape = .ellipse,
+            .text_orientation = .vertical_rl,
         },
         style,
         narrow_text,
         &breaks,
     );
     try std.testing.expectEqual(@as(u16, 16), narrow.font_size_px);
-    try std.testing.expectEqual(@as(u8, 0), narrow.size_enum);
+    try std.testing.expectEqual(overlay.TextSize.default, narrow.size_enum);
     try std.testing.expect(narrow.line_count >= 4);
     try std.testing.expectEqual(@as(u8, 0), narrow.fit_flags);
     try std.testing.expectEqual(@as(u16, narrow_text.len), breaks[narrow.line_count - 1]);
@@ -156,7 +154,7 @@ test "fitText selects largest fitting font across wide, medium, and tall-narrow 
     const hard_text = "Extraordinary";
     const hard = try overlay.fitText(
         &paint,
-        .{ .x = 0, .y = 0, .w = 48, .h = 160, .shape = @backingInt(sidecar.Shape.rect) },
+        .{ .x = 0, .y = 0, .w = 48, .h = 160, .shape = .rect },
         style,
         hard_text,
         &breaks,
@@ -198,10 +196,10 @@ test "golden TRN1 page matches independent Surface and EinkSurface reference fra
     const ref_paint_eink = gfx.paintTable(gfx.EinkSurface, &ref_eink, &gfx.Capabilities.eink_gray4);
 
     const specs = [_]overlay.BubbleSpec{
-        .{ .x = 24, .y = 26, .w = 180, .h = 90, .shape = @backingInt(sidecar.Shape.rect), .text_orientation = 0 },
-        .{ .x = 230, .y = 32, .w = 176, .h = 104, .shape = @backingInt(sidecar.Shape.rounded_rect), .text_orientation = 0, .corner_radius = 16 },
-        .{ .x = 24, .y = 168, .w = 72, .h = 220, .shape = @backingInt(sidecar.Shape.ellipse), .text_orientation = @backingInt(sidecar.TextOrientation.vertical_rl) },
-        .{ .x = 140, .y = 340, .w = 240, .h = 128, .shape = @backingInt(sidecar.Shape.cloud), .text_orientation = 0 },
+        .{ .x = 24, .y = 26, .w = 180, .h = 90, .shape = .rect, .text_orientation = .horizontal },
+        .{ .x = 230, .y = 32, .w = 176, .h = 104, .shape = .rounded_rect, .text_orientation = .horizontal, .corner_radius = 16 },
+        .{ .x = 24, .y = 168, .w = 72, .h = 220, .shape = .ellipse, .text_orientation = .vertical_rl },
+        .{ .x = 140, .y = 340, .w = 240, .h = 128, .shape = .cloud, .text_orientation = .horizontal },
     };
     const eng_texts = [_][]const u8{
         "Hey!",
@@ -363,8 +361,8 @@ test "contained bubble deduplicates damage and undersized damage array fails wit
     const paint = gfx.paintTable(gfx.Surface, &surf, &gfx.Capabilities.desktop_argb8888);
     const style = overlay.Style{};
 
-    const outer = overlay.BubbleSpec{ .x = 20, .y = 20, .w = 140, .h = 120, .shape = @backingInt(sidecar.Shape.rect) };
-    const inner = overlay.BubbleSpec{ .x = 40, .y = 40, .w = 80, .h = 40, .shape = @backingInt(sidecar.Shape.rect) };
+    const outer = overlay.BubbleSpec{ .x = 20, .y = 20, .w = 140, .h = 120, .shape = .rect };
+    const inner = overlay.BubbleSpec{ .x = 40, .y = 40, .w = 80, .h = 40, .shape = .rect };
     var br0: [overlay.max_lines]u16 = undefined;
     var br1: [overlay.max_lines]u16 = undefined;
     const fit0 = try overlay.fitText(&paint, outer, style, "Outer", &br0);
@@ -433,7 +431,7 @@ test "fitText clipped >max_lines preserves final break == text.len for renderBub
     defer surf.deinit(std.testing.allocator);
     const paint = gfx.paintTable(gfx.Surface, &surf, &gfx.Capabilities.desktop_argb8888);
     const style = overlay.Style{};
-    const tiny = overlay.BubbleSpec{ .x = 10, .y = 10, .w = 24, .h = 24, .shape = @backingInt(sidecar.Shape.rect) };
+    const tiny = overlay.BubbleSpec{ .x = 10, .y = 10, .w = 24, .h = 24, .shape = .rect };
 
     var long_text: [400]u8 = undefined;
     for (&long_text, 0..) |*ch, idx| {

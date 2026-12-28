@@ -7,12 +7,10 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const util = @import("util.zig");
 
 /// Report whether this target enables ARMv8.1-M Helium MVE floating-point SIMD.
-pub fn hasHeliumMve() bool {
-    return comptime (builtin.cpu.arch == .thumb) and
-        std.Target.arm.featureSetHas(builtin.cpu.features, .mve_fp);
-}
+pub const hasHeliumMve = util.hasHeliumMve;
 
 /// Exact scalar signed `i8` dot product accumulated in `i32`.
 pub fn dotI8Scalar(a: []const i8, b: []const i8) i32 {
@@ -349,22 +347,7 @@ pub fn sqrtF32(x: f32) f32 {
 }
 
 /// Pure IEEE-754 `exp(d)` for `d <= 0.0` avoiding external `libm` calls.
-pub fn expNegF32(d: f32) f32 {
-    if (std.math.isNan(d)) return 0.0;
-    if (d >= 0.0) return 1.0;
-    if (d <= -87.3) return 0.0;
-    const log2_e: f32 = 1.4426950408889634;
-    const ln2_hi: f32 = 0.693145751953125;
-    const ln2_lo: f32 = 1.4286067653301870e-6;
-    const z: f32 = d * log2_e;
-    const k: i32 = @intFromFloat(z - 0.5);
-    const kf: f32 = @floatFromInt(k);
-    const r: f32 = (d - kf * ln2_hi) - kf * ln2_lo;
-    const poly: f32 = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))))));
-    const exp_bits: i32 = std.math.clamp(k + 127, 1, 254);
-    const scale: f32 = @bitCast(@as(u32, @intCast(exp_bits)) << 23);
-    return scale * poly;
-}
+pub const expNegF32 = util.expNegF32;
 
 /// Pure IEEE-754 sigmoid `1 / (1 + exp(-z))` avoiding overflow and `libm`.
 pub fn sigmoidF32(z: f32) f32 {

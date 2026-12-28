@@ -8,8 +8,8 @@
 const std = @import("std");
 const sidecar = @import("sidecar.zig");
 
-/// Rectangle fill callback matching `overlay.Paint.fill_rect`.
-pub const FillFn = *const fn (?*anyopaque, i32, i32, i32, i32, u32) void;
+/// Rectangle fill callback matching `overlay.Paint.VTable.fill_rect`.
+pub const FillFn = *const fn (*anyopaque, i32, i32, i32, i32, u32) void;
 
 const MaskBox = struct {
     x: i32,
@@ -20,7 +20,7 @@ const MaskBox = struct {
 
 /// Fill `shape` mask strictly bounded within `[x..x+w, y..y+h]`.
 pub fn fillShapeMask(
-    user: ?*anyopaque,
+    ctx: *anyopaque,
     fill_opt: ?FillFn,
     x: i32,
     y: i32,
@@ -34,15 +34,15 @@ pub fn fillShapeMask(
     if (w <= 0 or h <= 0) return;
     const box = MaskBox{ .x = x, .y = y, .w = w, .h = h };
     switch (shape) {
-        .rect => fill(user, box.x, box.y, box.w, box.h, color),
-        .rounded_rect => fillRoundedRect(user, fill, box, corner_radius, color),
-        .ellipse => fillEllipse(user, fill, box, color),
-        .cloud => fillCloud(user, fill, box, color),
+        .rect => fill(ctx, box.x, box.y, box.w, box.h, color),
+        .rounded_rect => fillRoundedRect(ctx, fill, box, corner_radius, color),
+        .ellipse => fillEllipse(ctx, fill, box, color),
+        .cloud => fillCloud(ctx, fill, box, color),
     }
 }
 
 fn fillRoundedRect(
-    user: ?*anyopaque,
+    ctx: *anyopaque,
     fill: FillFn,
     rect: MaskBox,
     corner_radius: u16,
@@ -50,11 +50,11 @@ fn fillRoundedRect(
 ) void {
     const r = @min(@as(i32, corner_radius), @min(@divFloor(rect.w, 2), @divFloor(rect.h, 2)));
     if (r <= 0) {
-        fill(user, rect.x, rect.y, rect.w, rect.h, color);
+        fill(ctx, rect.x, rect.y, rect.w, rect.h, color);
         return;
     }
     const mid_h = rect.h - 2 * r;
-    if (mid_h > 0) fill(user, rect.x, rect.y + r, rect.w, mid_h, color);
+    if (mid_h > 0) fill(ctx, rect.x, rect.y + r, rect.w, mid_h, color);
 
     const diam: u64 = @intCast(r * 2);
     const limit: u64 = diam * diam;
@@ -66,14 +66,14 @@ fn fillRoundedRect(
         const inset = @max(@divFloor(r * 2 - 1 - half2 + 1, 2), 0);
         const span_w = rect.w - 2 * inset;
         if (span_w > 0) {
-            fill(user, rect.x + inset, rect.y + row, span_w, 1, color);
-            fill(user, rect.x + inset, rect.y + rect.h - 1 - row, span_w, 1, color);
+            fill(ctx, rect.x + inset, rect.y + row, span_w, 1, color);
+            fill(ctx, rect.x + inset, rect.y + rect.h - 1 - row, span_w, 1, color);
         }
     }
 }
 
 fn fillEllipse(
-    user: ?*anyopaque,
+    ctx: *anyopaque,
     fill: FillFn,
     rect: MaskBox,
     color: u32,
@@ -94,12 +94,12 @@ fn fillEllipse(
         const x0 = @as(i64, rect.w) - 1 - @as(i64, @intCast(half2));
         const left: i32 = @intCast(@max(@divFloor(x0 + 1, 2), 0));
         const right: i32 = @min(rect.w - left, rect.w);
-        if (right > left) fill(user, rect.x + left, rect.y + row, right - left, 1, color);
+        if (right > left) fill(ctx, rect.x + left, rect.y + row, right - left, 1, color);
     }
 }
 
 fn fillCloud(
-    user: ?*anyopaque,
+    ctx: *anyopaque,
     fill: FillFn,
     rect: MaskBox,
     color: u32,
@@ -112,7 +112,7 @@ fn fillCloud(
         .w = @max(rect.w - 2 * @as(i32, @intCast(@divFloor(w, 10))), 1),
         .h = @max(rect.h - 2 * @as(i32, @intCast(@divFloor(h, 10))), 1),
     };
-    fillEllipse(user, fill, core, color);
+    fillEllipse(ctx, fill, core, color);
 
     const lobe_rx = @max(@divFloor(rect.w, 6), 1);
     const lobe_ry = @max(@divFloor(rect.h, 6), 1);
@@ -130,6 +130,6 @@ fn fillCloud(
         const lh = @min(lobe_ry * 2, rect.h);
         const lx = std.math.clamp(rect.x + a.x - @divFloor(lw, 2), rect.x, rect.x + rect.w - lw);
         const ly = std.math.clamp(rect.y + a.y - @divFloor(lh, 2), rect.y, rect.y + rect.h - lh);
-        fillEllipse(user, fill, .{ .x = lx, .y = ly, .w = lw, .h = lh }, color);
+        fillEllipse(ctx, fill, .{ .x = lx, .y = ly, .w = lw, .h = lh }, color);
     }
 }

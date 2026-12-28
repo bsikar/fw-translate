@@ -222,7 +222,7 @@ fn runSentence(
         .src_ids = src_ids,
         .greedy_ids = greedy_ids,
         .decoded_en = decoded_en,
-        .stopped_on_eos = stats.stopped_on_eos != 0,
+        .stopped_on_eos = stats.stopped_on_eos,
         .weight_bytes_read = stats.weight_bytes_read,
         .steps = steps,
     };
@@ -306,7 +306,7 @@ fn runBatchPass(
     for (pool.jobs, 0..) |job, idx| {
         out_cases[idx] = .{
             .greedy_ids = try allocator.dupe(u32, tgt_pool[job.tgt_off .. job.tgt_off + job.out_len]),
-            .stopped_on_eos = job.stopped_on_eos != 0,
+            .stopped_on_eos = job.stopped_on_eos,
         };
         built_cases += 1;
     }
@@ -413,7 +413,7 @@ pub fn evaluateTokenizerOnly(
         done += 1;
     }
 
-    var m_hdr = std.mem.zeroes(fw.MarianHeader);
+    var m_hdr: fw.MarianHeader = .{};
     m_hdr.vocab_size = v_hdr.vocab_size;
     return .{ .allocator = allocator, .vocab = v_hdr, .marian = m_hdr, .cases = cases };
 }

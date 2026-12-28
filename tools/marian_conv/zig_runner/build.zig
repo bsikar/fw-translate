@@ -47,6 +47,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_mod.addOptions("tool_options", test_options);
+    test_mod.addImport("fw_translate", translate_mod);
     test_mod.addImport("runner", runner_mod);
 
     const runner_tests = b.addTest(.{ .root_module = test_mod });

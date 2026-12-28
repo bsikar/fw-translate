@@ -45,11 +45,10 @@ pub const ScriptCounts = struct {
 
 /// Complete selection result.
 pub const Selection = struct {
-    language: u8 = 0,
-    reason: u8 = 0,
-    ocr_model: u8 = 0,
-    nmt_model: u8 = 0,
-    reserved: [4]u8 = .{ 0, 0, 0, 0 },
+    language: Language = .unknown,
+    reason: SelectionReason = .unknown,
+    ocr_model: OcrModel = .none,
+    nmt_model: NmtModel = .none,
     counts: ScriptCounts = .{},
 };
 
@@ -96,11 +95,10 @@ pub fn selectFromCounts(hint: Language, counts: ScriptCounts) Selection {
     const nmt = nmtModelFor(chosen.lang);
 
     return .{
-        .language = @backingInt(chosen.lang),
-        .reason = @backingInt(chosen.reason),
-        .ocr_model = @backingInt(ocr),
-        .nmt_model = @backingInt(nmt),
-        .reserved = .{ 0, 0, 0, 0 },
+        .language = chosen.lang,
+        .reason = chosen.reason,
+        .ocr_model = ocr,
+        .nmt_model = nmt,
         .counts = counts,
     };
 }

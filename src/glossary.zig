@@ -9,6 +9,7 @@ const std = @import("std");
 const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
 const sidecar = @import("sidecar.zig");
+const util = @import("util.zig");
 const lang_mod = @import("lang.zig");
 
 pub const Error = err_mod.TranslateError;
@@ -136,8 +137,13 @@ pub const EntryRecord = struct {
 /// Substituted placeholder mapping recorded during masking and consumed during restore.
 pub const SubstitutionItem = struct {
     entry_index: u16,
-    honorific: u8,
-    reserved: u8 = 0,
+    honorific: Honorific,
+};
+
+/// Result of masking glossary terms into caller-owned UTF-8 storage.
+pub const MaskResult = struct {
+    masked_len: usize,
+    plan: SubstitutionPlan,
 };
 
 /// Fixed-capacity caller-owned substitution plan (`max_plan_items` entries).
@@ -153,7 +159,7 @@ pub const SubstitutionPlan = struct {
         while (i < self.count) : (i += 1) {
             const slot = out[i * 4 ..][0..4];
             writeU16Le(slot[0..2], self.items[i].entry_index);
-            slot[2] = self.items[i].honorific;
+            slot[2] = @backingInt(self.items[i].honorific);
             slot[3] = 0;
         }
         return need;
@@ -169,11 +175,10 @@ pub const SubstitutionPlan = struct {
         while (i < count) : (i += 1) {
             const slot = bytes[i * 4 ..][0..4];
             if (slot[3] != 0) return Error.InvalidArg;
-            if (Honorific.fromRaw(slot[2]) == null) return Error.InvalidArg;
+            const hon = Honorific.fromRaw(slot[2]) orelse return Error.InvalidArg;
             plan.items[i] = .{
                 .entry_index = readU16Le(slot[0..2]),
-                .honorific = slot[2],
-                .reserved = 0,
+                .honorific = hon,
             };
         }
         return plan;
@@ -308,14 +313,12 @@ pub const TglView = struct {
         self: TglView,
         src_utf8: []const u8,
         out_masked: []u8,
-        out_plan: *SubstitutionPlan,
-    ) Error!usize {
+    ) Error!MaskResult {
         var plan = SubstitutionPlan{};
         const need_len = try self.measureMask(src_utf8, &plan);
         if (need_len > out_masked.len) return Error.InvalidSize;
         const written = try self.writeMasked(src_utf8, out_masked);
-        out_plan.* = plan;
-        return written;
+        return .{ .masked_len = written, .plan = plan };
     }
 
     /// Atomically validate capacities and emit both masked UTF-8 and serialized substitution plan bytes.
@@ -346,8 +349,7 @@ pub const TglView = struct {
                 need_len += placeholder_len;
                 plan.items[plan.count] = .{
                     .entry_index = hit.entry_idx,
-                    .honorific = @backingInt(hit.honorific),
-                    .reserved = 0,
+                    .honorific = hit.honorific,
                 };
                 plan.count += 1;
                 cursor += hit.consumed;
@@ -409,8 +411,7 @@ fn restoreUsingView(
             if (slot_idx >= plan.count) return Error.InvalidArg;
             const item = plan.items[slot_idx];
             const base = try view.englishAt(item.entry_index);
-            const hon = Honorific.fromRaw(item.honorific) orelse return Error.InvalidArg;
-            const suffix = honorificToAppend(base, hon);
+            const suffix = honorificToAppend(base, item.honorific);
             need_len = std.math.add(usize, need_len, base.len + suffix.len) catch return Error.InvalidSize;
             cursor += placeholder_len;
             continue;
@@ -426,8 +427,7 @@ fn restoreUsingView(
         if (parsePlaceholderToken(eng_utf8[cursor..])) |slot_idx| {
             const item = plan.items[slot_idx];
             const base = view.englishAt(item.entry_index) catch unreachable;
-            const hon = Honorific.fromRaw(item.honorific) orelse unreachable;
-            const suffix = honorificToAppend(base, hon);
+            const suffix = honorificToAppend(base, item.honorific);
             @memcpy(out_restored[out_len..][0..base.len], base);
             out_len += base.len;
             if (suffix.len > 0) {
@@ -607,12 +607,12 @@ pub const GlossaryTable = struct {
         self.* = fresh;
     }
 
-    /// Mask known terms in `src_utf8`, returning masked bytes length and populating `out_plan`.
-    pub fn maskText(self: *const GlossaryTable, src_utf8: []const u8, out_masked: []u8, out_plan: *SubstitutionPlan) Error!usize {
+    /// Mask known terms in `src_utf8`, returning masked bytes length and substitution plan.
+    pub fn maskText(self: *const GlossaryTable, src_utf8: []const u8, out_masked: []u8) Error!MaskResult {
         var tmp: [header_bytes + max_entries * entry_bytes + max_pool_bytes]u8 = undefined;
         const len = try self.save(&tmp);
         const view = try TglView.open(tmp[0..len]);
-        return view.maskText(src_utf8, out_masked, out_plan);
+        return view.maskText(src_utf8, out_masked);
     }
 
     /// Restore masked placeholder tokens in `eng_utf8` using this table's canonical English strings.
@@ -909,28 +909,11 @@ fn writeEntryRecord(dst: *[entry_bytes]u8, rec: EntryRecord) void {
     dst[11] = rec.reserved[2];
 }
 
-fn allZero(slice: []const u8) bool {
-    for (slice) |b| {
-        if (b != 0) return false;
-    }
-    return true;
-}
-
-fn readU16Le(bytes: *const [2]u8) u16 {
-    return std.mem.readInt(u16, bytes, .little);
-}
-
-fn readU32Le(bytes: *const [4]u8) u32 {
-    return std.mem.readInt(u32, bytes, .little);
-}
-
-fn writeU16Le(dst: *[2]u8, value: u16) void {
-    std.mem.writeInt(u16, dst, value, .little);
-}
-
-fn writeU32Le(dst: *[4]u8, value: u32) void {
-    std.mem.writeInt(u32, dst, value, .little);
-}
+const allZero = util.allZero;
+const readU16Le = util.readU16Le;
+const readU32Le = util.readU32Le;
+const writeU16Le = util.writeU16Le;
+const writeU32Le = util.writeU32Le;
 
 const test_sut = @This();
 
@@ -1009,24 +992,22 @@ test "multi-page Japanese golden chapter extracts candidates, translates once, a
     };
     var mask_buf: [128]u8 = undefined;
     var rest_buf: [128]u8 = undefined;
-    var plan: test_sut.SubstitutionPlan = .{};
-
     // Page 0 bubble 0 ("Tanaka-san!") -> "Wait, Tanaka-san!"
-    const m0 = try series_table.maskText(page0_b0, &mask_buf, &plan);
-    try std.testing.expectEqualStrings("__G00__!", mask_buf[0..m0]);
-    const r0 = try series_table.restoreText(&plan, mockDriftingNmt(mask_buf[0..m0], 0), &rest_buf);
+    const m0 = try series_table.maskText(page0_b0, &mask_buf);
+    try std.testing.expectEqualStrings("__G00__!", mask_buf[0..m0.masked_len]);
+    const r0 = try series_table.restoreText(&m0.plan, mockDriftingNmt(mask_buf[0..m0.masked_len], 0), &rest_buf);
     try std.testing.expectEqualStrings(expected_renders[0], rest_buf[0..r0]);
 
     // Page 0 bubble 1 -> "Tanaka holds Excalibur"
-    const m1 = try series_table.maskText(page0_b1, &mask_buf, &plan);
-    try std.testing.expectEqualStrings("__G00__\xe3\x81\xaf__G01__\xe3\x82\x92", mask_buf[0..m1]);
-    const r1 = try series_table.restoreText(&plan, mockDriftingNmt(mask_buf[0..m1], 0), &rest_buf);
+    const m1 = try series_table.maskText(page0_b1, &mask_buf);
+    try std.testing.expectEqualStrings("__G00__\xe3\x81\xaf__G01__\xe3\x82\x92", mask_buf[0..m1.masked_len]);
+    const r1 = try series_table.restoreText(&m1.plan, mockDriftingNmt(mask_buf[0..m1.masked_len], 0), &rest_buf);
     try std.testing.expectEqualStrings(expected_renders[1], rest_buf[0..r1]);
 
     // Page 2 bubble 0 ("Tanaka-kun da") -> "That is Tanaka-kun!"
-    const m3 = try series_table.maskText(page2_b0, &mask_buf, &plan);
-    try std.testing.expectEqualStrings("__G00__\xe3\x81\xa0", mask_buf[0..m3]);
-    const r3 = try series_table.restoreText(&plan, mockDriftingNmt(mask_buf[0..m3], 2), &rest_buf);
+    const m3 = try series_table.maskText(page2_b0, &mask_buf);
+    try std.testing.expectEqualStrings("__G00__\xe3\x81\xa0", mask_buf[0..m3.masked_len]);
+    const r3 = try series_table.restoreText(&m3.plan, mockDriftingNmt(mask_buf[0..m3.masked_len], 2), &rest_buf);
     try std.testing.expectEqualStrings(expected_renders[3], rest_buf[0..r3]);
 }
 
@@ -1045,24 +1026,22 @@ test "Korean honorific policy keeps -nim/-ssi suffixes and avoids double suffixe
 
     var mask_buf: [64]u8 = undefined;
     var rest_buf: [64]u8 = undefined;
-    var plan: test_sut.SubstitutionPlan = .{};
-
-    const ml0 = try table.maskText(bub0, &mask_buf, &plan);
-    try std.testing.expectEqualStrings("__G00__", mask_buf[0..ml0]);
-    const rl0 = try table.restoreText(&plan, "Hello __G00__", &rest_buf);
+    const ml0 = try table.maskText(bub0, &mask_buf);
+    try std.testing.expectEqualStrings("__G00__", mask_buf[0..ml0.masked_len]);
+    const rl0 = try table.restoreText(&ml0.plan, "Hello __G00__", &rest_buf);
     try std.testing.expectEqualStrings("Hello Minjun-nim", rest_buf[0..rl0]);
 
-    const ml1 = try table.maskText(bub1, &mask_buf, &plan);
-    try std.testing.expectEqualStrings("__G00__", mask_buf[0..ml1]);
-    const rl1 = try table.restoreText(&plan, "Call __G00__", &rest_buf);
+    const ml1 = try table.maskText(bub1, &mask_buf);
+    try std.testing.expectEqualStrings("__G00__", mask_buf[0..ml1.masked_len]);
+    const rl1 = try table.restoreText(&ml1.plan, "Call __G00__", &rest_buf);
     try std.testing.expectEqualStrings("Call Minjun-ssi", rest_buf[0..rl1]);
 
     // Entry already ending in -nim does not append a duplicate -nim suffix.
     var pre_suffixed = test_sut.GlossaryTable.init(.korean, 1);
     try pre_suffixed.upsert(minjun, "Minjun-nim");
-    const ml2 = try pre_suffixed.maskText(bub0, &mask_buf, &plan);
-    try std.testing.expectEqualStrings("__G00__", mask_buf[0..ml2]);
-    const rl2 = try pre_suffixed.restoreText(&plan, "Hi __G00__", &rest_buf);
+    const ml2 = try pre_suffixed.maskText(bub0, &mask_buf);
+    try std.testing.expectEqualStrings("__G00__", mask_buf[0..ml2.masked_len]);
+    const rl2 = try pre_suffixed.restoreText(&ml2.plan, "Hi __G00__", &rest_buf);
     try std.testing.expectEqualStrings("Hi Minjun-nim", rest_buf[0..rl2]);
 }
 
@@ -1074,16 +1053,14 @@ test "TglView maskText and restoreText preserve output buffers on capacity failu
     const view = try test_sut.TglView.open(wire2[0..l1]);
 
     var tiny_mask = [_]u8{ 0xAA, 0xBB };
-    var plan: test_sut.SubstitutionPlan = .{ .count = 99 };
-    try std.testing.expectError(error.InvalidSize, view.maskText("\xe3\x82\xbf\xe3\x83\x8a\xe3\x82\xab", &tiny_mask, &plan));
+    try std.testing.expectError(error.InvalidSize, view.maskText("\xe3\x82\xbf\xe3\x83\x8a\xe3\x82\xab", &tiny_mask));
     try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB }, &tiny_mask);
-    try std.testing.expectEqual(@as(usize, 99), plan.count);
 
     var mask_ok: [32]u8 = undefined;
-    const ml = try view.maskText("\xe3\x82\xbf\xe3\x83\x8a\xe3\x82\xab\xe3\x81\x95\xe3\x82\x93", &mask_ok, &plan);
-    try std.testing.expectEqualStrings("__G00__", mask_ok[0..ml]);
+    const ml = try view.maskText("\xe3\x82\xbf\xe3\x83\x8a\xe3\x82\xab\xe3\x81\x95\xe3\x82\x93", &mask_ok);
+    try std.testing.expectEqualStrings("__G00__", mask_ok[0..ml.masked_len]);
 
     var tiny_rest = [_]u8{ 0x55, 0x66 };
-    try std.testing.expectError(error.InvalidSize, view.restoreText(&plan, "__G00__", &tiny_rest));
+    try std.testing.expectError(error.InvalidSize, view.restoreText(&ml.plan, "__G00__", &tiny_rest));
     try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x66 }, &tiny_rest);
 }

@@ -8,6 +8,7 @@
 const std = @import("std");
 const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -821,28 +822,11 @@ fn writeBubbleRecord(dst: *[bubble_bytes]u8, b: BubbleRecord) void {
     dst[43] = b.reserved[2];
 }
 
-fn allZero(slice: []const u8) bool {
-    for (slice) |byte| {
-        if (byte != 0) return false;
-    }
-    return true;
-}
-
-fn readU16Le(bytes: *const [2]u8) u16 {
-    return std.mem.readInt(u16, bytes, .little);
-}
-
-fn readU32Le(bytes: *const [4]u8) u32 {
-    return std.mem.readInt(u32, bytes, .little);
-}
-
-fn writeU16Le(dst: *[2]u8, value: u16) void {
-    std.mem.writeInt(u16, dst, value, .little);
-}
-
-fn writeU32Le(dst: *[4]u8, value: u32) void {
-    std.mem.writeInt(u32, dst, value, .little);
-}
+const allZero = util.allZero;
+const readU16Le = util.readU16Le;
+const readU32Le = util.readU32Le;
+const writeU16Le = util.writeU16Le;
+const writeU32Le = util.writeU32Le;
 
 const test_sut = @This();
 

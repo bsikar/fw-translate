@@ -266,7 +266,7 @@ test "batched queue decode with refill matches single-sequence greedy bit-for-bi
         defer alloc.free(single_work);
         var ref_toks: [5 * 5]u32 = undefined;
         var ref_lens: [5]u32 = undefined;
-        var ref_eos: [5]u8 = undefined;
+        var ref_eos: [5]bool = undefined;
         for (specs, 0..) |sp, idx| {
             const st = try marian.greedyDecode(view, src_pool[sp.off .. sp.off + sp.len], sp.cap, single_work, ref_toks[idx * 5 ..][0..sp.cap]);
             ref_lens[idx] = st.generated_tokens;
@@ -306,7 +306,7 @@ test "batched queue decode with refill matches single-sequence greedy bit-for-bi
         try expect(dec3_sum <= st3.total_weight_bytes_read);
 
         for (jobs3, 0..) |j, idx| {
-            try expectEqual(@as(u8, 1), j.completed);
+            try expectEqual(true, j.completed);
             try expectEqual(ref_lens[idx], j.out_len);
             try expectEqual(ref_eos[idx], j.stopped_on_eos);
             for (0..j.out_len) |k| {
@@ -419,7 +419,7 @@ test "small beam search (width 2..4) runs across queue refill with traced KV and
     try expectEqual(@as(u32, 3), st.completed_jobs);
     try expect(st.decoder_steps >= 1 and st.total_weight_bytes_read > 0);
     for (jobs) |j| {
-        try expectEqual(@as(u8, 1), j.completed);
+        try expectEqual(true, j.completed);
         try expect(j.out_len >= 1 and j.out_len <= 4);
     }
 }

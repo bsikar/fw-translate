@@ -7,6 +7,7 @@
 const std = @import("std");
 const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -565,22 +566,8 @@ fn indexLessThan(
     return ord == .lt or (ord == .eq and id_a < id_b);
 }
 
-fn readU16(bytes: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, bytes[off..][0..2], .little);
-}
-
-fn readU32(bytes: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, bytes[off..][0..4], .little);
-}
-
-fn readF32(bytes: []const u8, off: usize) f32 {
-    return @bitCast(readU32(bytes, off));
-}
-
-fn writeU16(bytes: []u8, off: usize, val: u16) void {
-    std.mem.writeInt(u16, bytes[off..][0..2], val, .little);
-}
-
-fn writeU32(bytes: []u8, off: usize, val: u32) void {
-    std.mem.writeInt(u32, bytes[off..][0..4], val, .little);
-}
+const readU16 = util.readU16;
+const readU32 = util.readU32;
+const readF32 = util.readF32;
+const writeU16 = util.writeU16;
+const writeU32 = util.writeU32;

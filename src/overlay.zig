@@ -108,34 +108,39 @@ pub const PixelFormat = enum(u8) {
 /// Per-canvas capability flags for overlay rendering.
 pub const CanvasCaps = struct {
     pixel_format: PixelFormat = .gray8,
-    color: u8 = 0,
-    alpha: u8 = 0,
-    gray4: u8 = 0,
-    dither: u8 = 0,
-    line: u8 = 0,
-    blit: u8 = 0,
-    clip: u8 = 0,
+    color: bool = false,
+    alpha: bool = false,
+    gray4: bool = false,
+    dither: bool = false,
+    line: bool = false,
+    blit: bool = false,
+    clip: bool = false,
 };
 
-/// Drawing vtable for bubble overlay rendering.
+/// Drawing interface for bubble overlay rendering.
 pub const Paint = struct {
-    user: ?*anyopaque,
-    fill_rect: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void,
-    draw_text: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: []const u8, fg: u32, bg: u32) void,
-    text_size: ?*const fn (user: ?*anyopaque, str: []const u8) TextExtent,
-    draw_text_face: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: []const u8, face: u8, fg: u32, bg: u32) void = null,
-    text_size_face: ?*const fn (user: ?*anyopaque, str: []const u8, face: u8) TextExtent = null,
-    draw_text_style: ?*const fn (user: ?*anyopaque, x: i32, y: i32, str: []const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void = null,
-    text_size_style: ?*const fn (user: ?*anyopaque, str: []const u8, face: u8, weight: u8, size: u8) TextExtent = null,
-    draw_line: ?*const fn (user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void = null,
-    blit: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, pixels: []const u8, stride: i32, format: u8) void = null,
-    push_clip: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32) void = null,
-    pop_clip: ?*const fn (user: ?*anyopaque) void = null,
-    fill_rect_alpha: ?*const fn (user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) void = null,
+    ctx: *anyopaque,
+    vtable: *const VTable,
     caps: ?*const CanvasCaps = null,
+
+    /// Callback table implemented by host or embedded display surfaces.
+    pub const VTable = struct {
+        fill_rect: ?*const fn (ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void = null,
+        draw_text: ?*const fn (ctx: *anyopaque, x: i32, y: i32, str: []const u8, fg: u32, bg: u32) void = null,
+        text_size: ?*const fn (ctx: *anyopaque, str: []const u8) TextExtent = null,
+        draw_text_face: ?*const fn (ctx: *anyopaque, x: i32, y: i32, str: []const u8, face: Face, fg: u32, bg: u32) void = null,
+        text_size_face: ?*const fn (ctx: *anyopaque, str: []const u8, face: Face) TextExtent = null,
+        draw_text_style: ?*const fn (ctx: *anyopaque, x: i32, y: i32, str: []const u8, face: Face, weight: Weight, size: TextSize, fg: u32, bg: u32) void = null,
+        text_size_style: ?*const fn (ctx: *anyopaque, str: []const u8, face: Face, weight: Weight, size: TextSize) TextExtent = null,
+        draw_line: ?*const fn (ctx: *anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void = null,
+        blit: ?*const fn (ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32, pixels: []const u8, stride: i32, format: PixelFormat) void = null,
+        push_clip: ?*const fn (ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32) void = null,
+        pop_clip: ?*const fn (ctx: *anyopaque) void = null,
+        fill_rect_alpha: ?*const fn (ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u8) void = null,
+    };
 };
 
-/// Visual configuration .
+/// Visual configuration for bubble overlay rendering.
 pub const Style = struct {
     fg_color: u32 = default_fg,
     bg_color: u32 = default_bg,
@@ -143,38 +148,35 @@ pub const Style = struct {
     pad: i16 = 4,
     border_w: i16 = 0,
     line_gap: i16 = 0,
-    alignment: u8 = @backingInt(Alignment.center),
-    face: u8 = @backingInt(Face.sans),
-    weight: u8 = @backingInt(Weight.regular),
+    alignment: Alignment = .center,
+    face: Face = .sans,
+    weight: Weight = .regular,
     flags: u8 = 0,
-    reserved: [2]u8 = .{ 0, 0 },
 };
 
-/// Bubble geometry .
+/// Bubble geometry descriptor for overlay fitting and rendering.
 pub const BubbleSpec = struct {
     x: u16,
     y: u16,
     w: u16,
     h: u16,
-    shape: u8 = @backingInt(sidecar.Shape.rect),
-    text_orientation: u8 = @backingInt(sidecar.TextOrientation.horizontal),
+    shape: sidecar.Shape = .rect,
+    text_orientation: sidecar.TextOrientation = .horizontal,
     corner_radius: u16 = 0,
-    reserved: u32 = 0,
 };
 
-/// Fit search result .
+/// Best-fit font selection and line layout metrics.
 pub const FitResult = struct {
     font_size_px: u16 = 0,
     line_count: u16 = 0,
     max_line_width: u16 = 0,
     total_height: u16 = 0,
-    size_enum: u8 = 0,
+    size_enum: TextSize = .default,
     fit_flags: u8 = 0,
-    reserved: [2]u8 = .{ 0, 0 },
 };
 
 const FontRung = struct {
-    size_enum: u8,
+    size_enum: TextSize,
     use_styled: bool,
     line_height: u16,
 };
@@ -202,20 +204,12 @@ const candidate_sizes = [_]TextSize{
 /// Validate a bubble geometry descriptor cleanly before reading or drawing.
 pub fn validateBubble(bubble: BubbleSpec) Error!void {
     if (bubble.w == 0 or bubble.h == 0) return Error.InvalidSize;
-    if (sidecar.Shape.fromRaw(bubble.shape) == null) return Error.InvalidArg;
-    if (sidecar.TextOrientation.fromRaw(bubble.text_orientation) == null) return Error.InvalidArg;
-    if (bubble.reserved != 0) return Error.InvalidArg;
 }
 
 /// Validate overlay style fields cleanly.
 pub fn validateStyle(style: Style) Error!void {
     if (style.pad < 0 or style.border_w < 0 or style.line_gap < 0) return Error.InvalidArg;
-    if (Alignment.fromRaw(style.alignment) == null) return Error.InvalidArg;
-    if (Face.fromRaw(style.face) == null) return Error.InvalidArg;
-    if (Weight.fromRaw(style.weight) == null) return Error.InvalidArg;
-    if (style.flags != 0 or style.reserved[0] != 0 or style.reserved[1] != 0) {
-        return Error.InvalidArg;
-    }
+    if (style.flags != 0) return Error.InvalidArg;
 }
 
 /// Compute the inscribed safe text box inside a bubble mask contour.
@@ -226,7 +220,7 @@ pub fn safeTextRect(bubble: BubbleSpec, style: Style) Error!Rect {
     const w: i32 = @intCast(bubble.w);
     const h: i32 = @intCast(bubble.h);
     const base_pad: i32 = @as(i32, style.pad) + @as(i32, style.border_w);
-    const shape = sidecar.Shape.fromRaw(bubble.shape).?;
+    const shape = bubble.shape;
 
     var margin_x: i32 = base_pad;
     var margin_y: i32 = base_pad;
@@ -271,22 +265,23 @@ fn shapeSafeScale(shape: sidecar.Shape, w: i32, h: i32) struct { x_num: i32, y_n
 fn measureSpan(
     paint: *const Paint,
     rung: FontRung,
-    face: u8,
-    weight: u8,
+    face: Face,
+    weight: Weight,
     text: []const u8,
 ) TextExtent {
     if (text.len == 0) return .{ .w = 0, .h = rung.line_height };
+    const vt = paint.vtable;
     if (rung.use_styled) {
-        if (paint.text_size_style) |m| {
-            return m(paint.user, text, face, weight, rung.size_enum);
+        if (vt.text_size_style) |m| {
+            return m(paint.ctx, text, face, weight, rung.size_enum);
         }
     }
-    if (paint.text_size) |m| {
-        return m(paint.user, text);
-    } else if (paint.text_size_face) |m| {
-        return m(paint.user, text, face);
-    } else if (paint.text_size_style) |m| {
-        return m(paint.user, text, face, weight, rung.size_enum);
+    if (vt.text_size) |m| {
+        return m(paint.ctx, text);
+    } else if (vt.text_size_face) |m| {
+        return m(paint.ctx, text, face);
+    } else if (vt.text_size_style) |m| {
+        return m(paint.ctx, text, face, weight, rung.size_enum);
     }
     return .{};
 }
@@ -294,8 +289,8 @@ fn measureSpan(
 fn drawLineSlice(
     paint: *const Paint,
     rung: FontRung,
-    face: u8,
-    weight: u8,
+    face: Face,
+    weight: Weight,
     x: i32,
     y: i32,
     line_bytes: []const u8,
@@ -303,40 +298,44 @@ fn drawLineSlice(
     bg: u32,
 ) void {
     if (line_bytes.len == 0) return;
+    const vt = paint.vtable;
     if (rung.use_styled) {
-        if (paint.draw_text_style) |draw| {
-            draw(paint.user, x, y, line_bytes, face, weight, rung.size_enum, fg, bg);
+        if (vt.draw_text_style) |draw| {
+            draw(paint.ctx, x, y, line_bytes, face, weight, rung.size_enum, fg, bg);
             return;
         }
     }
-    if (paint.draw_text) |draw| {
-        draw(paint.user, x, y, line_bytes, fg, bg);
-    } else if (paint.draw_text_face) |draw| {
-        draw(paint.user, x, y, line_bytes, face, fg, bg);
-    } else if (paint.draw_text_style) |draw| {
-        draw(paint.user, x, y, line_bytes, face, weight, rung.size_enum, fg, bg);
+    if (vt.draw_text) |draw| {
+        draw(paint.ctx, x, y, line_bytes, fg, bg);
+    } else if (vt.draw_text_face) |draw| {
+        draw(paint.ctx, x, y, line_bytes, face, fg, bg);
+    } else if (vt.draw_text_style) |draw| {
+        draw(paint.ctx, x, y, line_bytes, face, weight, rung.size_enum, fg, bg);
     }
 }
 
 fn canMeasure(paint: *const Paint) bool {
-    return paint.text_size_style != null or paint.text_size_face != null or paint.text_size != null;
+    const vt = paint.vtable;
+    return vt.text_size_style != null or vt.text_size_face != null or vt.text_size != null;
 }
 
 fn canDrawText(paint: *const Paint) bool {
-    return paint.draw_text_style != null or paint.draw_text_face != null or paint.draw_text != null;
+    const vt = paint.vtable;
+    return vt.draw_text_style != null or vt.draw_text_face != null or vt.draw_text != null;
 }
 
 fn collectRungs(
     paint: *const Paint,
-    face: u8,
-    weight: u8,
+    face: Face,
+    weight: Weight,
     out: *[candidate_sizes.len + 1]FontRung,
 ) usize {
     var count: usize = 0;
     const probe: []const u8 = "Mg";
-    if (paint.text_size_style != null and paint.draw_text_style != null) {
+    const vt = paint.vtable;
+    if (vt.text_size_style != null and vt.draw_text_style != null) {
         for (candidate_sizes) |sz| {
-            const r = FontRung{ .size_enum = @backingInt(sz), .use_styled = true, .line_height = 0 };
+            const r = FontRung{ .size_enum = sz, .use_styled = true, .line_height = 0 };
             const h = measureSpan(paint, r, face, weight, probe).h;
             if (h == 0 or h > std.math.maxInt(u16)) continue;
             const h16: u16 = @intCast(h);
@@ -348,13 +347,13 @@ fn collectRungs(
                 }
             }
             if (!dup) {
-                out[count] = .{ .size_enum = @backingInt(sz), .use_styled = true, .line_height = h16 };
+                out[count] = .{ .size_enum = sz, .use_styled = true, .line_height = h16 };
                 count += 1;
             }
         }
     }
-    if (paint.text_size != null and paint.draw_text != null) {
-        const r = FontRung{ .size_enum = 0, .use_styled = false, .line_height = 0 };
+    if (vt.text_size != null and vt.draw_text != null) {
+        const r = FontRung{ .size_enum = .default, .use_styled = false, .line_height = 0 };
         const h = measureSpan(paint, r, face, weight, probe).h;
         if (h > 0 and h <= std.math.maxInt(u16)) {
             const h16: u16 = @intCast(h);
@@ -366,15 +365,15 @@ fn collectRungs(
                 }
             }
             if (smaller) {
-                out[count] = .{ .size_enum = 0, .use_styled = false, .line_height = h16 };
+                out[count] = .{ .size_enum = .default, .use_styled = false, .line_height = h16 };
                 count += 1;
             }
         }
     }
     if (count == 0 and canMeasure(paint) and canDrawText(paint)) {
-        const fallback_styled = paint.text_size_style != null and paint.draw_text_style != null;
+        const fallback_styled = vt.text_size_style != null and vt.draw_text_style != null;
         const probe_rung = FontRung{
-            .size_enum = if (fallback_styled) @backingInt(TextSize.size_3) else 0,
+            .size_enum = if (fallback_styled) .size_3 else .default,
             .use_styled = fallback_styled,
             .line_height = 0,
         };
@@ -618,7 +617,7 @@ pub fn fitText(
     };
 }
 
-fn selectRungForPx(paint: *const Paint, face: u8, weight: u8, target_px: u16) ?FontRung {
+fn selectRungForPx(paint: *const Paint, face: Face, weight: Weight, target_px: u16) ?FontRung {
     var rungs: [candidate_sizes.len + 1]FontRung = undefined;
     const count = collectRungs(paint, face, weight, &rungs);
     if (count == 0) return null;
@@ -657,8 +656,8 @@ pub fn fillShapeMask(
     color: u32,
 ) void {
     overlay_mask.fillShapeMask(
-        paint.user,
-        paint.fill_rect,
+        paint.ctx,
+        paint.vtable.fill_rect,
         rect.x,
         rect.y,
         rect.w,
@@ -680,7 +679,7 @@ pub fn renderBubble(
 ) Error!Rect {
     const safe = try safeTextRect(bubble, style);
     try validateRenderLines(english_utf8, line_breaks);
-    if (paint.fill_rect == null) return Error.NotSupported;
+    if (paint.vtable.fill_rect == null) return Error.NotSupported;
 
     var selected_rung: ?FontRung = null;
     if (english_utf8.len > 0) {
@@ -695,11 +694,11 @@ pub fn renderBubble(
         .w = @intCast(bubble.w),
         .h = @intCast(bubble.h),
     };
-    const clip_bound = paint.push_clip != null and paint.pop_clip != null;
-    if (clip_bound) paint.push_clip.?(paint.user, damage.x, damage.y, damage.w, damage.h);
-    defer if (clip_bound) paint.pop_clip.?(paint.user);
+    const clip_bound = paint.vtable.push_clip != null and paint.vtable.pop_clip != null;
+    if (clip_bound) paint.vtable.push_clip.?(paint.ctx, damage.x, damage.y, damage.w, damage.h);
+    defer if (clip_bound) paint.vtable.pop_clip.?(paint.ctx);
 
-    const shape = sidecar.Shape.fromRaw(bubble.shape).?;
+    const shape = bubble.shape;
     if (style.border_w > 0) {
         fillShapeMask(paint, damage, shape, bubble.corner_radius, style.border_color);
         const bw: i32 = style.border_w;
@@ -742,7 +741,7 @@ fn drawFittedLines(
 
     const block_h: i32 = @intCast(computeBlockHeight(@intCast(vis_lines), rung.line_height, @intCast(style.line_gap)));
     var y = safe.y + @divFloor(@max(safe.h - block_h, 0), 2);
-    const alignment = Alignment.fromRaw(style.alignment).?;
+    const alignment = style.alignment;
 
     var line_start: usize = 0;
     for (line_breaks[0..vis_lines]) |end_u16| {
@@ -825,7 +824,7 @@ pub fn renderPage(
     out_damage: []Rect,
 ) Error!usize {
     try validateStyle(style);
-    if (paint.fill_rect == null) return Error.NotSupported;
+    if (paint.vtable.fill_rect == null) return Error.NotSupported;
 
     const view = try sidecar.SidecarView.open(trn1_bytes);
     const page = try view.pageAt(page_index);
@@ -836,7 +835,7 @@ pub fn renderPage(
     var check_i: usize = 0;
     while (check_i < count) : (check_i += 1) {
         const b = try view.bubbleAt(@intCast(page.first_bubble + @as(u32, @intCast(check_i))));
-        const spec = specFromRecord(b);
+        const spec = try specFromRecord(b);
         try validateBubble(spec);
         if (b.line_count > max_lines) return Error.InvalidSize;
         if (b.english_text_len > 0) {
@@ -859,7 +858,7 @@ pub fn renderPage(
         const lc = try view.lineBreaks(bubble_idx, &breaks_buf);
         _ = try renderBubble(
             paint,
-            specFromRecord(b),
+            try specFromRecord(b),
             style,
             b.font_size_px,
             eng,
@@ -880,14 +879,14 @@ fn findBubbleByOrder(view: sidecar.SidecarView, page: sidecar.PageEntry, order: 
     return Error.ValidationFailed;
 }
 
-fn specFromRecord(b: sidecar.BubbleRecord) BubbleSpec {
+fn specFromRecord(b: sidecar.BubbleRecord) Error!BubbleSpec {
     return .{
         .x = b.x,
         .y = b.y,
         .w = b.w,
         .h = b.h,
-        .shape = b.shape,
-        .text_orientation = b.text_orientation,
+        .shape = sidecar.Shape.fromRaw(b.shape) orelse return Error.InvalidArg,
+        .text_orientation = sidecar.TextOrientation.fromRaw(b.text_orientation) orelse return Error.InvalidArg,
         .corner_radius = b.corner_radius,
     };
 }

@@ -8,6 +8,7 @@ const std = @import("std");
 const ops = @import("marian_ops.zig");
 const cont = @import("marian_container.zig");
 const err_mod = @import("err.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 pub const TmntView = cont.TmntView;
@@ -185,9 +186,8 @@ pub fn greedyDecode(
     return .{
         .weight_bytes_read = bytes_read,
         .generated_tokens = @intCast(generated),
-        .stopped_on_eos = if (stopped_eos) 1 else 0,
-        .used_helium_mve = if (ops.hasHeliumMve()) 1 else 0,
-        .reserved = .{ 0, 0 },
+        .stopped_on_eos = stopped_eos,
+        .used_helium_mve = ops.hasHeliumMve(),
     };
 }
 
@@ -958,10 +958,5 @@ fn addInPlace(dst: []f32, src: []const f32) void {
     }
 }
 
-fn checkedMul(a: usize, b: usize) Error!usize {
-    return std.math.mul(usize, a, b) catch Error.OutOfRange;
-}
-
-fn checkedAdd(a: usize, b: usize) Error!usize {
-    return std.math.add(usize, a, b) catch Error.OutOfRange;
-}
+const checkedMul = util.checkedMulRange;
+const checkedAdd = util.checkedAddRange;

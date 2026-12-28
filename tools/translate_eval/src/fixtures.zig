@@ -24,17 +24,9 @@ pub const tmnt_dec_layers: usize = 1;
 /// IEEE 802.3 CRC-32 forwarded from `fw_translate.crc32`.
 pub const crc32Ieee = fw.crc32.crc32;
 
-fn writeU16(buf: []u8, off: usize, v: u16) void {
-    std.mem.writeInt(u16, buf[off..][0..2], v, .little);
-}
-
-fn writeU32(buf: []u8, off: usize, v: u32) void {
-    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
-}
-
-fn writeF32(buf: []u8, off: usize, v: f32) void {
-    writeU32(buf, off, @bitCast(v));
-}
+const writeU16 = fw.util.writeU16;
+const writeU32 = fw.util.writeU32;
+const writeF32 = fw.util.writeF32;
 
 /// Quantize finite float value to affine `i8` centered around zero point.
 pub fn quantizeF32ToI8(val: f32, scale: f32, zp: i8) i8 {

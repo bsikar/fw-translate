@@ -22,17 +22,9 @@ const PageFixtures = struct {
     nmt: []fixtures.NmtCase,
 };
 
-fn align4(n: usize) usize {
-    return (n + 3) & ~@as(usize, 3);
-}
-
-fn writeU16(buf: []u8, off: usize, v: u16) void {
-    std.mem.writeInt(u16, buf[off..][0..2], v, .little);
-}
-
-fn writeU32(buf: []u8, off: usize, v: u32) void {
-    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
-}
+const align4 = fw.util.alignUp4;
+const writeU16 = fw.util.writeU16;
+const writeU32 = fw.util.writeU32;
 
 fn langCode(lang: []const u8) u8 {
     if (std.mem.eql(u8, lang, "ko")) return 1;

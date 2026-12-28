@@ -36,24 +36,23 @@ pub const max_glossary_bytes = ckpt.max_glossary_bytes;
 
 const workspace_magic: u32 = 0x574A5254; // Little-endian "TRJW".
 
-/// scheduler policy configuration.
+/// Scheduler policy configuration.
 pub const Policy = struct {
     battery_min_pct: u8 = ckpt.default_batt_pct,
     battery_hysteresis_pct: u8 = 0,
     nmt_batch_max: u8 = ckpt.default_batch,
-    yield_to_reader: u8 = 1,
-    yield_to_display: u8 = 1,
-    reserved0: [3]u8 = .{ 0, 0, 0 },
+    yield_to_reader: bool = true,
+    yield_to_display: bool = true,
     overlay_style: overlay.Style = .{},
 };
 
-/// power and foreground contention sample.
+/// Power and foreground contention sample.
 pub const EnvState = ckpt.EnvState;
 /// OCR page-detector output item.
 pub const OcrBubble = ckpt.OcrBubble;
-/// byte span within flat batch translation buffers.
+/// Byte span within flat batch translation buffers.
 pub const Span = ckpt.Span;
-/// observable scheduler snapshot.
+/// Observable scheduler snapshot.
 pub const Status = ckpt.Status;
 
 /// OCR page callback output summary.
@@ -66,44 +65,49 @@ pub const OcrPageResult = struct {
 
 /// Injected pipeline callbacks.
 pub const Hooks = struct {
-    user: ?*anyopaque = null,
+    ctx: *anyopaque,
+    vtable: *const VTable,
     paint: ?*const overlay.Paint = null,
-    ocr_page: ?*const fn (
-        user: ?*anyopaque,
-        chapter: *const ChapterSpec,
-        page_index: u16,
-        out_bubbles: []OcrBubble,
-        out_text_buf: []u8,
-    ) Error!OcrPageResult = null,
-    translate_term: ?*const fn (
-        user: ?*anyopaque,
-        source_lang: u8,
-        src_utf8: []const u8,
-        out_eng_utf8: []u8,
-    ) Error!usize = null,
-    translate_batch: ?*const fn (
-        user: ?*anyopaque,
-        nmt_model: u8,
-        src_buf: []const u8,
-        src_spans: []const Span,
-        out_eng_buf: []u8,
-        out_eng_spans: []Span,
-    ) Error!void = null,
-    load_glossary: ?*const fn (
-        user: ?*anyopaque,
-        title_id: u32,
-        out_tgl_buf: []u8,
-    ) Error!usize = null,
-    save_checkpoint: ?*const fn (
-        user: ?*anyopaque,
-        ckpt_bytes: []const u8,
-    ) Error!void = null,
-    commit_chapter: ?*const fn (
-        user: ?*anyopaque,
-        chapter: *const ChapterSpec,
-        trn1_bytes: []const u8,
-        tgl1_bytes: []const u8,
-    ) Error!void = null,
+
+    /// Callback table bridging chapter pipeline stages to NPU and storage backends.
+    pub const VTable = struct {
+        ocr_page: ?*const fn (
+            ctx: *anyopaque,
+            chapter: *const ChapterSpec,
+            page_index: u16,
+            out_bubbles: []OcrBubble,
+            out_text_buf: []u8,
+        ) Error!OcrPageResult = null,
+        translate_term: ?*const fn (
+            ctx: *anyopaque,
+            source_lang: sidecar.Language,
+            src_utf8: []const u8,
+            out_eng_utf8: []u8,
+        ) Error!usize = null,
+        translate_batch: ?*const fn (
+            ctx: *anyopaque,
+            nmt_model: lang.NmtModel,
+            src_buf: []const u8,
+            src_spans: []const Span,
+            out_eng_buf: []u8,
+            out_eng_spans: []Span,
+        ) Error!void = null,
+        load_glossary: ?*const fn (
+            ctx: *anyopaque,
+            title_id: u32,
+            out_tgl_buf: []u8,
+        ) Error!usize = null,
+        save_checkpoint: ?*const fn (
+            ctx: *anyopaque,
+            ckpt_bytes: []const u8,
+        ) Error!void = null,
+        commit_chapter: ?*const fn (
+            ctx: *anyopaque,
+            chapter: *const ChapterSpec,
+            trn1_bytes: []const u8,
+            tgl1_bytes: []const u8,
+        ) Error!void = null,
+    };
 };
 
 const QueueItem = struct {
@@ -191,8 +195,6 @@ fn validatePolicy(p: *const Policy) Error!void {
     if (p.battery_min_pct == 0 or p.battery_min_pct > 100) return Error.InvalidArg;
     if (p.battery_hysteresis_pct > 50) return Error.InvalidArg;
     if (p.nmt_batch_max > max_batch) return Error.InvalidArg;
-    if (p.yield_to_reader > 1 or p.yield_to_display > 1) return Error.InvalidArg;
-    if (!allZero(&p.reserved0)) return Error.InvalidArg;
     try overlay.validateStyle(p.overlay_style);
 }
 
@@ -227,13 +229,13 @@ pub fn enqueue(work_buf: []u8, chapter: *const ChapterSpec) Error!void {
     try ckpt.validateChapterSpec(chapter);
 
     if (ws.has_active and sameChapter(&ws.active, chapter)) {
-        if (chapter.unread != 0) ws.active.unread = 1;
+        if (chapter.unread) ws.active.unread = true;
         return;
     }
     var i: usize = 0;
     while (i < ws.queue_len) : (i += 1) {
         if (sameChapter(&ws.queue[i].spec, chapter)) {
-            if (chapter.unread != 0) ws.queue[i].spec.unread = 1;
+            if (chapter.unread) ws.queue[i].spec.unread = true;
             ws.queue[i].spec.trigger = chapter.trigger;
             ws.queue[i].spec.sidecar_key = chapter.sidecar_key;
             ws.queue[i].spec.page_count = chapter.page_count;
@@ -256,8 +258,8 @@ pub fn cancel(work_buf: []u8, title_id: u32, chapter_order: u32, hooks: ?*const 
     if (ws.has_active and ws.active.title_id == title_id and ws.active.chapter_order == chapter_order) {
         clearActiveChapter(ws);
         if (hooks) |h| {
-            if (h.save_checkpoint) |save_fn| {
-                save_fn(h.user, &.{}) catch {};
+            if (h.vtable.save_checkpoint) |save_fn| {
+                save_fn(h.ctx, &.{}) catch {};
             }
         }
         return;
@@ -281,28 +283,7 @@ pub fn cancel(work_buf: []u8, title_id: u32, chapter_order: u32, hooks: ?*const 
 /// Restore interrupted active chapter state from a CRC-32-checked `TRJC` checkpoint blob.
 pub fn restoreCheckpoint(work_buf: []u8, ckpt_bytes: []const u8) Error!void {
     const ws = try bindInitializedMut(work_buf);
-    var next_chapter: ChapterSpec = undefined;
-    var next_stage: Stage = undefined;
-    var next_lang: sidecar.Language = undefined;
-    var next_seq: u32 = 0;
-    var next_ocr: u16 = 0;
-    var next_tr: u16 = 0;
-    var next_bubbles: u16 = 0;
-    var next_breaks: u32 = 0;
-    var next_pool: u32 = 0;
-    var next_tgl: u32 = 0;
-
-    try ckpt.restoreCheckpoint(ckpt_bytes, .{
-        .chapter = &next_chapter,
-        .stage = &next_stage,
-        .resolved_lang = &next_lang,
-        .checkpoint_seq = &next_seq,
-        .pages_ocr_done = &next_ocr,
-        .pages_translated_done = &next_tr,
-        .bubble_count = &next_bubbles,
-        .line_break_count = &next_breaks,
-        .text_pool_bytes = &next_pool,
-        .tgl1_len = &next_tgl,
+    const meta = try ckpt.restoreCheckpoint(ckpt_bytes, .{
         .pages = &ws.pages,
         .bubbles = &ws.bubbles,
         .line_breaks = &ws.line_breaks,
@@ -310,23 +291,23 @@ pub fn restoreCheckpoint(work_buf: []u8, ckpt_bytes: []const u8) Error!void {
         .tgl1_bytes = &ws.tgl1_buf,
     });
 
-    if (next_tgl > 0) {
-        try ws.glossary_tbl.load(ws.tgl1_buf[0..next_tgl]);
+    if (meta.tgl1_len > 0) {
+        try ws.glossary_tbl.load(ws.tgl1_buf[0..meta.tgl1_len]);
     } else {
-        ws.glossary_tbl = glossary.GlossaryTable.init(next_lang, next_chapter.sidecar_key.glossary_revision);
+        ws.glossary_tbl = glossary.GlossaryTable.init(meta.resolved_lang, meta.chapter.sidecar_key.glossary_revision);
     }
 
-    ws.active = next_chapter;
+    ws.active = meta.chapter;
     ws.has_active = true;
-    ws.stage = next_stage;
-    ws.resolved_lang = next_lang;
-    ws.checkpoint_seq = next_seq;
-    ws.pages_ocr_done = next_ocr;
-    ws.pages_translated_done = next_tr;
-    ws.bubble_count = next_bubbles;
-    ws.line_break_count = next_breaks;
-    ws.text_pool_bytes = next_pool;
-    ws.tgl1_len = next_tgl;
+    ws.stage = meta.stage;
+    ws.resolved_lang = meta.resolved_lang;
+    ws.checkpoint_seq = meta.checkpoint_seq;
+    ws.pages_ocr_done = meta.pages_ocr_done;
+    ws.pages_translated_done = meta.pages_translated_done;
+    ws.bubble_count = meta.bubble_count;
+    ws.line_break_count = meta.line_break_count;
+    ws.text_pool_bytes = meta.text_pool_bytes;
+    ws.tgl1_len = meta.tgl1_len;
     ws.state = .running;
     ws.pause_reason = .none;
     ws.last_error = null;
@@ -334,9 +315,9 @@ pub fn restoreCheckpoint(work_buf: []u8, ckpt_bytes: []const u8) Error!void {
 }
 
 /// Inspect scheduler snapshot without mutating state.
-pub fn getStatus(work_buf: []const u8, out_status: *Status) Error!void {
+pub fn getStatus(work_buf: []const u8) Error!Status {
     const ws = try bindInitializedConst(work_buf);
-    out_status.* = buildStatus(ws, ws.state);
+    return buildStatus(ws, ws.state);
 }
 
 /// Query queued/active state of `(title_id, chapter_order)` for reader UI badges.
@@ -360,21 +341,18 @@ pub fn step(
     work_buf: []u8,
     env: *const EnvState,
     hooks: *const Hooks,
-    out_status: *Status,
-) Error!void {
+) Error!Status {
     const ws = try bindInitializedMut(work_buf);
-    if (env.battery_pct > 100 or env.charging > 1 or env.reader_active > 1 or env.display_busy > 1) {
+    if (env.battery_pct > 100) {
         return Error.InvalidArg;
     }
 
     if (ws.state == .failed and ws.has_active) {
-        out_status.* = buildStatus(ws, .failed);
         return ws.last_error orelse Error.InvalidState;
     }
 
     if (applyPowerAndYieldGate(ws, env)) {
-        out_status.* = buildStatus(ws, ws.state);
-        return;
+        return buildStatus(ws, ws.state);
     }
 
     if (!ws.has_active) {
@@ -382,8 +360,7 @@ pub fn step(
             ws.state = .idle;
             ws.stage = .none;
             ws.pause_reason = .none;
-            out_status.* = buildStatus(ws, .idle);
-            return;
+            return buildStatus(ws, .idle);
         }
         activateNextQueued(ws);
     }
@@ -393,33 +370,32 @@ pub fn step(
     advanceActiveStage(ws, hooks) catch |e| {
         ws.state = .failed;
         ws.last_error = e;
-        out_status.* = buildStatus(ws, .failed);
         return e;
     };
 
     if (!ws.has_active and ws.stage == .done) {
-        out_status.* = buildCompletedSnapshot(ws);
+        const snap = buildCompletedSnapshot(ws);
         ws.stage = .none;
         ws.state = .idle;
         ws.active = .{};
-        return;
+        return snap;
     }
 
-    out_status.* = buildStatus(ws, ws.state);
+    return buildStatus(ws, ws.state);
 }
 
 fn applyPowerAndYieldGate(ws: *Workspace, env: *const EnvState) bool {
-    if (ws.policy.yield_to_reader != 0 and env.reader_active != 0) {
+    if (ws.policy.yield_to_reader and env.reader_active) {
         ws.state = .yielded;
         ws.pause_reason = .reader_active;
         return true;
     }
-    if (ws.policy.yield_to_display != 0 and env.display_busy != 0) {
+    if (ws.policy.yield_to_display and env.display_busy) {
         ws.state = .yielded;
         ws.pause_reason = .display_busy;
         return true;
     }
-    if (env.charging == 0) {
+    if (!env.charging) {
         const thresh: u16 = if (ws.battery_paused)
             @min(@as(u16, 100), @as(u16, ws.policy.battery_min_pct) + ws.policy.battery_hysteresis_pct)
         else
@@ -465,13 +441,13 @@ fn activateNextQueued(ws: *Workspace) void {
     ws.text_pool_bytes = 0;
     ws.tgl1_len = 0;
     ws.glossary_tbl = glossary.GlossaryTable.init(
-        sidecar.Language.fromRaw(chosen.lang_hint) orelse .unknown,
+        chosen.lang_hint,
         chosen.sidecar_key.glossary_revision,
     );
 }
 
 fn beatsQueueEntry(cand: QueueItem, cur: QueueItem) bool {
-    if (cand.spec.unread != cur.spec.unread) return cand.spec.unread > cur.spec.unread;
+    if (cand.spec.unread != cur.spec.unread) return cand.spec.unread;
     if (cand.spec.chapter_order != cur.spec.chapter_order) {
         return cand.spec.chapter_order < cur.spec.chapter_order;
     }
@@ -489,14 +465,14 @@ fn advanceActiveStage(ws: *Workspace, hooks: *const Hooks) Error!void {
 }
 
 fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
-    const ocr_fn = hooks.ocr_page orelse return Error.NotSupported;
+    const ocr_fn = hooks.vtable.ocr_page orelse return Error.NotSupported;
     if (ws.pages_ocr_done >= ws.active.page_count) {
         ws.stage = .lang_glossary;
         return;
     }
 
     const ocr_res = try ocr_fn(
-        hooks.user,
+        hooks.ctx,
         &ws.active,
         ws.pages_ocr_done,
         &ws.stage_ocr_bubbles,
@@ -540,8 +516,8 @@ fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
             .y = src.y,
             .w = src.w,
             .h = src.h,
-            .shape = src.shape,
-            .text_orientation = src.text_orientation,
+            .shape = @backingInt(src.shape),
+            .text_orientation = @backingInt(src.text_orientation),
             .corner_radius = src.corner_radius,
             .reading_order = src.reading_order,
             .ocr_confidence_bps = src.ocr_confidence_bps,
@@ -589,18 +565,17 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
         counts.other_count +|= c.other_count;
     }
 
-    const hint = sidecar.Language.fromRaw(ws.active.lang_hint) orelse .unknown;
-    const sel = lang.selectFromCounts(hint, counts);
-    ws.resolved_lang = sidecar.Language.fromRaw(sel.language) orelse .unknown;
+    const sel = lang.selectFromCounts(ws.active.lang_hint, counts);
+    ws.resolved_lang = sel.language;
     if (ws.resolved_lang != .unknown) {
-        ws.active.sidecar_key.source_lang = sel.language;
+        ws.active.sidecar_key.source_lang = @backingInt(sel.language);
     }
 
     var loaded_existing = false;
-    if (hooks.load_glossary) |load_fn| {
+    if (hooks.vtable.load_glossary) |load_fn| {
         var tgl_len: usize = 0;
         var load_ok = true;
-        tgl_len = load_fn(hooks.user, ws.active.title_id, &ws.tgl1_buf) catch |e| switch (e) {
+        tgl_len = load_fn(hooks.ctx, ws.active.title_id, &ws.tgl1_buf) catch |e| switch (e) {
             Error.NotFound => blk: {
                 load_ok = false;
                 break :blk 0;
@@ -628,7 +603,7 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
 
     var added_terms: u32 = 0;
     if (ws.bubble_count > 0 and ws.resolved_lang != .unknown) {
-        if (hooks.translate_term) |term_fn| {
+        if (hooks.vtable.translate_term) |term_fn| {
             const cand_count = try glossary.extractCandidates(
                 ws.resolved_lang,
                 &ws.glossary_tbl,
@@ -640,8 +615,8 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
             while (ci < cand_count) : (ci += 1) {
                 const cand = ws.candidates[ci];
                 const eng_len = try term_fn(
-                    hooks.user,
-                    @backingInt(ws.resolved_lang),
+                    hooks.ctx,
+                    ws.resolved_lang,
                     cand.stem_slice,
                     &ws.stage_text_a,
                 );
@@ -679,7 +654,7 @@ fn runTranslateFitPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
 
     const paint = hooks.paint orelse return Error.NotSupported;
     const page = ws.pages[ws.pages_translated_done];
-    if (page.bubble_count > 0 and hooks.translate_batch == null) {
+    if (page.bubble_count > 0 and hooks.vtable.translate_batch == null) {
         return Error.NotSupported;
     }
 
@@ -706,9 +681,9 @@ fn translateAndFitPageBubbles(
     page: sidecar.PageEntry,
 ) Error!void {
     if (page.bubble_count == 0) return;
-    const batch_fn = hooks.translate_batch orelse return Error.NotSupported;
+    const batch_fn = hooks.vtable.translate_batch orelse return Error.NotSupported;
     const tgl_view = try glossary.TglView.open(ws.tgl1_buf[0..ws.tgl1_len]);
-    const nmt_model = @backingInt(lang.nmtModelFor(ws.resolved_lang));
+    const nmt_model = lang.nmtModelFor(ws.resolved_lang);
     const batch_lim: usize = if (ws.policy.nmt_batch_max == 0) default_batch else ws.policy.nmt_batch_max;
 
     var offset: usize = 0;
@@ -722,17 +697,17 @@ fn translateAndFitPageBubbles(
         while (k < count) : (k += 1) {
             const b = ws.bubbles[@as(usize, page.first_bubble) + offset + k];
             const src_utf8 = ws.text_pool[b.source_text_off..][0..b.source_text_len];
-            const mlen = try tgl_view.maskText(
+            const masked = try tgl_view.maskText(
                 src_utf8,
                 ws.stage_text_a[masked_total..],
-                &ws.stage_plans[k],
             );
-            src_spans[k] = .{ .off = @intCast(masked_total), .len = @intCast(mlen) };
-            masked_total += mlen;
+            ws.stage_plans[k] = masked.plan;
+            src_spans[k] = .{ .off = @intCast(masked_total), .len = @intCast(masked.masked_len) };
+            masked_total += masked.masked_len;
         }
 
         try batch_fn(
-            hooks.user,
+            hooks.ctx,
             nmt_model,
             ws.stage_text_a[0..masked_total],
             src_spans[0..count],
@@ -763,8 +738,8 @@ fn translateAndFitPageBubbles(
                     .y = b_ptr.y,
                     .w = b_ptr.w,
                     .h = b_ptr.h,
-                    .shape = b_ptr.shape,
-                    .text_orientation = b_ptr.text_orientation,
+                    .shape = sidecar.Shape.fromRaw(b_ptr.shape) orelse return Error.ValidationFailed,
+                    .text_orientation = sidecar.TextOrientation.fromRaw(b_ptr.text_orientation) orelse return Error.ValidationFailed,
                     .corner_radius = b_ptr.corner_radius,
                 },
                 ws.policy.overlay_style,
@@ -812,7 +787,7 @@ fn resetPageFitFields(ws: *Workspace, page: sidecar.PageEntry) void {
 }
 
 fn runCommitSidecarStep(ws: *Workspace, hooks: *const Hooks) Error!void {
-    const commit_fn = hooks.commit_chapter orelse return Error.NotSupported;
+    const commit_fn = hooks.vtable.commit_chapter orelse return Error.NotSupported;
     const trn1_len = try sidecar.writeSidecar(
         &ws.active.sidecar_key,
         ws.pages[0..ws.pages_ocr_done],
@@ -823,14 +798,14 @@ fn runCommitSidecarStep(ws: *Workspace, hooks: *const Hooks) Error!void {
     );
 
     try commit_fn(
-        hooks.user,
+        hooks.ctx,
         &ws.active,
         ws.io_buf[0..trn1_len],
         ws.tgl1_buf[0..ws.tgl1_len],
     );
 
-    if (hooks.save_checkpoint) |save_fn| {
-        try save_fn(hooks.user, &.{});
+    if (hooks.vtable.save_checkpoint) |save_fn| {
+        try save_fn(hooks.ctx, &.{});
     }
 
     ws.has_active = false;
@@ -840,7 +815,7 @@ fn runCommitSidecarStep(ws: *Workspace, hooks: *const Hooks) Error!void {
 
 fn emitCheckpoint(ws: *Workspace, hooks: *const Hooks) Error!void {
     ws.checkpoint_seq +|= 1;
-    const save_fn = hooks.save_checkpoint orelse return;
+    const save_fn = hooks.vtable.save_checkpoint orelse return;
     const len = try ckpt.serializeCheckpoint(.{
         .chapter = &ws.active,
         .stage = ws.stage,
@@ -855,7 +830,7 @@ fn emitCheckpoint(ws: *Workspace, hooks: *const Hooks) Error!void {
         .tgl1_bytes = ws.tgl1_buf[0..ws.tgl1_len],
     }, &ws.io_buf);
 
-    return save_fn(hooks.user, ws.io_buf[0..len]);
+    return save_fn(hooks.ctx, ws.io_buf[0..len]);
 }
 
 fn clearActiveChapter(ws: *Workspace) void {
@@ -899,12 +874,11 @@ fn statusSnapshot(
         .pages_ocr_done = ws.pages_ocr_done,
         .pages_translated_done = ws.pages_translated_done,
         .last_error = last_error,
-        .state = @backingInt(state),
-        .stage = @backingInt(stage),
-        .pause_reason = @backingInt(pause_reason),
-        .resolved_lang = @backingInt(ws.resolved_lang),
-        .has_active = if (active_flag) 1 else 0,
-        .reserved0 = .{ 0, 0, 0, 0, 0 },
+        .state = state,
+        .stage = stage,
+        .pause_reason = pause_reason,
+        .resolved_lang = ws.resolved_lang,
+        .has_active = active_flag,
     };
 }
 
@@ -925,5 +899,3 @@ fn removeMatchingQueueEntry(ws: *Workspace, target: *const ChapterSpec) void {
         }
     }
 }
-
-const allZero = ckpt.allZero;

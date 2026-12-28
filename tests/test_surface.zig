@@ -19,24 +19,24 @@ pub const Extent = struct {
 pub const Capabilities = struct {
     pub const desktop_argb8888: overlay.CanvasCaps = .{
         .pixel_format = .argb8888,
-        .color = 1,
-        .alpha = 1,
-        .gray4 = 0,
-        .dither = 0,
-        .line = 1,
-        .blit = 1,
-        .clip = 1,
+        .color = true,
+        .alpha = true,
+        .gray4 = false,
+        .dither = false,
+        .line = true,
+        .blit = true,
+        .clip = true,
     };
 
     pub const eink_gray4: overlay.CanvasCaps = .{
         .pixel_format = .gray4,
-        .color = 0,
-        .alpha = 0,
-        .gray4 = 1,
-        .dither = 1,
-        .line = 1,
-        .blit = 1,
-        .clip = 1,
+        .color = false,
+        .alpha = false,
+        .gray4 = true,
+        .dither = true,
+        .line = true,
+        .blit = true,
+        .clip = true,
     };
 };
 
@@ -331,65 +331,68 @@ pub const EinkSurface = struct {
 
 pub fn paintTable(comptime Target: type, target: *Target, caps: *const overlay.CanvasCaps) overlay.Paint {
     const Callbacks = struct {
-        fn cast(user: ?*anyopaque) *Target {
-            return @ptrCast(@alignCast(user.?));
+        fn cast(ctx: *anyopaque) *Target {
+            return @ptrCast(@alignCast(ctx));
         }
-        fn fillRect(user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void {
-            cast(user).fill(.{ .x = x, .y = y, .w = w, .h = h }, color);
+        fn fillRect(ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32, color: u32) void {
+            cast(ctx).fill(.{ .x = x, .y = y, .w = w, .h = h }, color);
         }
-        fn drawText(user: ?*anyopaque, x: i32, y: i32, str: []const u8, fg: u32, bg: u32) void {
-            cast(user).drawText(str, x, y, fg, bg);
+        fn drawText(ctx: *anyopaque, x: i32, y: i32, str: []const u8, fg: u32, bg: u32) void {
+            cast(ctx).drawText(str, x, y, fg, bg);
         }
-        fn textSize(_: ?*anyopaque, str: []const u8) overlay.TextExtent {
+        fn textSize(_: *anyopaque, str: []const u8) overlay.TextExtent {
             const ext = measureSlice(str, .regular, 0);
             return .{ .w = ext.width, .h = ext.height };
         }
-        fn drawTextFace(user: ?*anyopaque, x: i32, y: i32, str: []const u8, _: u8, fg: u32, bg: u32) void {
-            cast(user).drawText(str, x, y, fg, bg);
+        fn drawTextFace(ctx: *anyopaque, x: i32, y: i32, str: []const u8, _: Face, fg: u32, bg: u32) void {
+            cast(ctx).drawText(str, x, y, fg, bg);
         }
-        fn textSizeFace(_: ?*anyopaque, str: []const u8, _: u8) overlay.TextExtent {
+        fn textSizeFace(_: *anyopaque, str: []const u8, _: Face) overlay.TextExtent {
             const ext = measureSlice(str, .regular, 0);
             return .{ .w = ext.width, .h = ext.height };
         }
-        fn drawTextStyle(user: ?*anyopaque, x: i32, y: i32, str: []const u8, face: u8, weight: u8, size: u8, fg: u32, bg: u32) void {
-            cast(user).drawTextStyle(
+        fn drawTextStyle(ctx: *anyopaque, x: i32, y: i32, str: []const u8, face: Face, weight: Weight, size: overlay.TextSize, fg: u32, bg: u32) void {
+            cast(ctx).drawTextStyle(
                 str,
                 x,
                 y,
-                Face.fromRaw(face) orelse .sans,
-                Weight.fromRaw(weight) orelse .regular,
-                size,
+                face,
+                weight,
+                @backingInt(size),
                 fg,
                 bg,
             );
         }
-        fn textSizeStyle(_: ?*anyopaque, str: []const u8, _: u8, weight: u8, size: u8) overlay.TextExtent {
-            const ext = measureSlice(str, Weight.fromRaw(weight) orelse .regular, size);
+        fn textSizeStyle(_: *anyopaque, str: []const u8, _: Face, weight: Weight, size: overlay.TextSize) overlay.TextExtent {
+            const ext = measureSlice(str, weight, @backingInt(size));
             return .{ .w = ext.width, .h = ext.height };
         }
-        fn drawLine(user: ?*anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void {
-            cast(user).line(x0, y0, x1, y1, color);
+        fn drawLine(ctx: *anyopaque, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) void {
+            cast(ctx).line(x0, y0, x1, y1, color);
         }
-        fn pushClip(user: ?*anyopaque, x: i32, y: i32, w: i32, h: i32) void {
-            cast(user).pushClip(.{ .x = x, .y = y, .w = w, .h = h });
+        fn pushClip(ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32) void {
+            cast(ctx).pushClip(.{ .x = x, .y = y, .w = w, .h = h });
         }
-        fn popClip(user: ?*anyopaque) void {
-            cast(user).popClip();
+        fn popClip(ctx: *anyopaque) void {
+            cast(ctx).popClip();
         }
+        const vtable: overlay.Paint.VTable = .{
+            .fill_rect = fillRect,
+            .draw_text = drawText,
+            .text_size = textSize,
+            .draw_text_face = drawTextFace,
+            .text_size_face = textSizeFace,
+            .draw_text_style = drawTextStyle,
+            .text_size_style = textSizeStyle,
+            .draw_line = drawLine,
+            .push_clip = pushClip,
+            .pop_clip = popClip,
+        };
     };
 
     return .{
-        .user = target,
-        .fill_rect = Callbacks.fillRect,
-        .draw_text = Callbacks.drawText,
-        .text_size = Callbacks.textSize,
-        .draw_text_face = Callbacks.drawTextFace,
-        .text_size_face = Callbacks.textSizeFace,
-        .draw_text_style = Callbacks.drawTextStyle,
-        .text_size_style = Callbacks.textSizeStyle,
-        .draw_line = Callbacks.drawLine,
-        .push_clip = Callbacks.pushClip,
-        .pop_clip = Callbacks.popClip,
+        .ctx = target,
+        .vtable = &Callbacks.vtable,
         .caps = caps,
     };
 }

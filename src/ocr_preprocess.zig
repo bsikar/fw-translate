@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const err_mod = @import("err.zig");
+const util = @import("util.zig");
 
 /// Stack staging capacity (bytes) for fused crop+resize+quantize streaming.
 /// Multiple of 12 and 16 so every full chunk saturates SIMD vector loops.
@@ -98,18 +99,16 @@ pub const ImageSpec = struct {
     stride_bytes: u32 = 0,
     width: u16 = 0,
     height: u16 = 0,
-    format: u8 = @backingInt(PixelFormat.gray8),
-    reserved: [3]u8 = .{ 0, 0, 0 },
+    format: PixelFormat = .gray8,
 };
 
 /// Target tensor resize, channel conversion, and rotation parameters.
 pub const PreprocessCfg = struct {
     dst_width: u16 = 0,
     dst_height: u16 = 0,
-    dst_format: u8 = @backingInt(PixelFormat.gray8),
-    rotation: u8 = @backingInt(Rotation.none),
-    coord_mode: u8 = @backingInt(CoordMode.half_pixel),
-    reserved: u8 = 0,
+    dst_format: PixelFormat = .gray8,
+    rotation: Rotation = .none,
+    coord_mode: CoordMode = .half_pixel,
 };
 
 /// Floating-point input normalization and TFLite affine int8 quantization parameters.
@@ -119,7 +118,6 @@ pub const QuantParams = struct {
     input_scale: f32 = 1.0 / 255.0,
     quant_scale: f32 = 1.0 / 128.0,
     zero_point: i8 = 0,
-    reserved: [3]u8 = .{ 0, 0, 0 },
 };
 
 const ValidatedSpec = struct {
@@ -144,10 +142,7 @@ pub const AffineQuant = struct {
 };
 
 /// Report whether this target enables ARMv8.1-M Helium MVE floating-point SIMD instructions.
-pub fn hasHeliumMve() bool {
-    return comptime (builtin.cpu.arch == .thumb) and
-        std.Target.arm.featureSetHas(builtin.cpu.features, .mve_fp);
-}
+pub const hasHeliumMve = util.hasHeliumMve;
 
 /// Suggest 90-degree CCW rotation when a cropped text region is taller than wide.
 pub fn suggestVerticalRotation(rect: Rect) Rotation {
@@ -158,10 +153,9 @@ pub fn suggestVerticalRotation(rect: Rect) Rotation {
 pub fn requiredDstBytes(
     width: u16,
     height: u16,
-    format_raw: u8,
+    fmt: PixelFormat,
 ) err_mod.TranslateError!usize {
     if (width == 0 or height == 0) return error.InvalidArg;
-    const fmt = PixelFormat.fromRaw(format_raw) orelse return error.InvalidArg;
     const px = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch {
         return error.OutOfRange;
     };
@@ -169,10 +163,8 @@ pub fn requiredDstBytes(
 }
 
 fn validateSpec(spec: ImageSpec, buf_len: usize) err_mod.TranslateError!ValidatedSpec {
-    if (!std.mem.eql(u8, &spec.reserved, &.{ 0, 0, 0 })) return error.InvalidArg;
     if (spec.width == 0 or spec.height == 0) return error.InvalidArg;
-    const fmt = PixelFormat.fromRaw(spec.format) orelse return error.InvalidArg;
-    const min_row: u32 = @as(u32, spec.width) * @as(u32, fmt.channels());
+    const min_row: u32 = @as(u32, spec.width) * @as(u32, spec.format.channels());
     if (spec.stride_bytes < min_row) return error.InvalidArg;
     const need_u64: u64 = (@as(u64, spec.height - 1) * @as(u64, spec.stride_bytes)) +
         @as(u64, min_row);
@@ -181,7 +173,7 @@ fn validateSpec(spec: ImageSpec, buf_len: usize) err_mod.TranslateError!Validate
         .stride_bytes = spec.stride_bytes,
         .width = spec.width,
         .height = spec.height,
-        .format = fmt,
+        .format = spec.format,
     };
 }
 
@@ -193,17 +185,13 @@ fn validateRect(spec: ValidatedSpec, rect: Rect) err_mod.TranslateError!void {
 }
 
 fn validateCfg(cfg: PreprocessCfg) err_mod.TranslateError!ValidatedCfg {
-    if (cfg.reserved != 0) return error.InvalidArg;
     if (cfg.dst_width == 0 or cfg.dst_height == 0) return error.InvalidArg;
-    const dst_fmt = PixelFormat.fromRaw(cfg.dst_format) orelse return error.InvalidArg;
-    const rot = Rotation.fromRaw(cfg.rotation) orelse return error.InvalidArg;
-    const coord = CoordMode.fromRaw(cfg.coord_mode) orelse return error.InvalidArg;
     return .{
         .dst_width = cfg.dst_width,
         .dst_height = cfg.dst_height,
-        .dst_format = dst_fmt,
-        .rotation = rot,
-        .coord_mode = coord,
+        .dst_format = cfg.dst_format,
+        .rotation = cfg.rotation,
+        .coord_mode = cfg.coord_mode,
     };
 }
 
@@ -212,7 +200,6 @@ pub fn buildAffineQuant(
     quant: QuantParams,
     fmt: PixelFormat,
 ) err_mod.TranslateError!AffineQuant {
-    if (!std.mem.eql(u8, &quant.reserved, &.{ 0, 0, 0 })) return error.InvalidArg;
     if (!std.math.isFinite(quant.input_scale) or quant.input_scale <= 0.0) {
         return error.InvalidArg;
     }
@@ -375,7 +362,7 @@ pub fn resizeCropRotateU8(
     const vspec = try validateSpec(spec, src.len);
     try validateRect(vspec, rect);
     const vcfg = try validateCfg(cfg);
-    const needed = try requiredDstBytes(vcfg.dst_width, vcfg.dst_height, @backingInt(vcfg.dst_format));
+    const needed = try requiredDstBytes(vcfg.dst_width, vcfg.dst_height, vcfg.dst_format);
     if (dst_u8.len < needed) return error.InvalidSize;
 
     const dst_ch: usize = vcfg.dst_format.channels();
@@ -480,12 +467,11 @@ fn normalizeScalarOnly(src: []const u8, fmt: PixelFormat, aq: AffineQuant, dst: 
 /// Normalize and int8-quantize packed `src_u8` into `dst_i8` with explicit SIMD mode.
 pub fn normalizeU8ToI8WithMode(
     src_u8: []const u8,
-    format_raw: u8,
+    fmt: PixelFormat,
     quant: QuantParams,
     dst_i8: []i8,
     comptime use_simd: bool,
 ) err_mod.TranslateError!usize {
-    const fmt = PixelFormat.fromRaw(format_raw) orelse return error.InvalidArg;
     const ch: usize = fmt.channels();
     if (src_u8.len == 0 or (src_u8.len % ch) != 0) return error.InvalidArg;
     if (dst_i8.len < src_u8.len) return error.InvalidSize;
@@ -506,11 +492,11 @@ pub fn normalizeU8ToI8WithMode(
 /// Normalize and int8-quantize packed `src_u8` using Helium MVE when enabled on target.
 pub fn normalizeU8ToI8(
     src_u8: []const u8,
-    format_raw: u8,
+    fmt: PixelFormat,
     quant: QuantParams,
     dst_i8: []i8,
 ) err_mod.TranslateError!usize {
-    return normalizeU8ToI8WithMode(src_u8, format_raw, quant, dst_i8, comptime hasHeliumMve());
+    return normalizeU8ToI8WithMode(src_u8, fmt, quant, dst_i8, comptime hasHeliumMve());
 }
 
 fn normalizeBlockWithAffine(
@@ -543,7 +529,7 @@ pub fn preprocessCropRotateToI8(
     const vspec = try validateSpec(spec, src.len);
     try validateRect(vspec, rect);
     const vcfg = try validateCfg(cfg);
-    const needed = try requiredDstBytes(vcfg.dst_width, vcfg.dst_height, @backingInt(vcfg.dst_format));
+    const needed = try requiredDstBytes(vcfg.dst_width, vcfg.dst_height, vcfg.dst_format);
     if (dst_i8.len < needed) return error.InvalidSize;
     const aq = try buildAffineQuant(quant, vcfg.dst_format);
 
@@ -591,13 +577,13 @@ test "OCR preprocessing rejects invalid geometry, stride, crop bounds, and quant
     var out_u8: [16]u8 = @splat(0x5A);
     var out_i8: [16]i8 = @splat(-77);
 
-    const bad_spec: test_sut.ImageSpec = .{ .stride_bytes = 3, .width = 4, .height = 4, .format = 1 };
+    const bad_spec: test_sut.ImageSpec = .{ .stride_bytes = 3, .width = 4, .height = 4, .format = .gray8 };
     try std.testing.expectError(
         error.InvalidArg,
         test_sut.resizeCropRotateU8(&img, bad_spec, .{ .x = 0, .y = 0, .width = 2, .height = 2 }, .{ .dst_width = 2, .dst_height = 2 }, &out_u8),
     );
 
-    const spec: test_sut.ImageSpec = .{ .stride_bytes = 4, .width = 4, .height = 4, .format = 1 };
+    const spec: test_sut.ImageSpec = .{ .stride_bytes = 4, .width = 4, .height = 4, .format = .gray8 };
     try std.testing.expectError(
         error.OutOfRange,
         test_sut.resizeCropRotateU8(&img, spec, .{ .x = 3, .y = 0, .width = 2, .height = 2 }, .{ .dst_width = 2, .dst_height = 2 }, &out_u8),
@@ -619,11 +605,11 @@ test "OCR preprocessing rejects invalid geometry, stride, crop bounds, and quant
     const zero_std_q: test_sut.QuantParams = .{ .inv_std = .{ 0.0, 1.0, 1.0 } };
     try std.testing.expectError(
         error.InvalidArg,
-        test_sut.normalizeU8ToI8(&img, 1, zero_std_q, &out_i8),
+        test_sut.normalizeU8ToI8(&img, .gray8, zero_std_q, &out_i8),
     );
     try std.testing.expectError(
         error.InvalidArg,
-        test_sut.requiredDstBytes(0, 4, 1),
+        test_sut.requiredDstBytes(0, 4, .gray8),
     );
 }
 
@@ -635,7 +621,7 @@ test "OCR crop and bilinear resize keep border isolation and match coordinate mo
         255, 30,  40,  255,
         255, 255, 255, 255,
     };
-    const spec: test_sut.ImageSpec = .{ .stride_bytes = 5, .width = 4, .height = 4, .format = 1 };
+    const spec: test_sut.ImageSpec = .{ .stride_bytes = 5, .width = 4, .height = 4, .format = .gray8 };
     const padded_img = [20]u8{
         255, 255, 255, 255, 99,
         255, 10,  20,  255, 99,
@@ -651,7 +637,7 @@ test "OCR crop and bilinear resize keep border isolation and match coordinate mo
         &padded_img,
         spec,
         crop,
-        .{ .dst_width = 1, .dst_height = 1, .coord_mode = @backingInt(test_sut.CoordMode.half_pixel) },
+        .{ .dst_width = 1, .dst_height = 1, .coord_mode = .half_pixel },
         &one,
     );
     try std.testing.expectEqual(@as(usize, 1), n1);
@@ -663,7 +649,7 @@ test "OCR crop and bilinear resize keep border isolation and match coordinate mo
         &padded_img,
         spec,
         crop,
-        .{ .dst_width = 3, .dst_height = 3, .coord_mode = @backingInt(test_sut.CoordMode.align_corners) },
+        .{ .dst_width = 3, .dst_height = 3, .coord_mode = .align_corners },
         &aligned,
     );
     try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 15, 20, 20, 25, 30, 30, 35, 40 }, &aligned);
@@ -674,7 +660,7 @@ test "OCR crop and bilinear resize keep border isolation and match coordinate mo
         &padded_img,
         spec,
         crop,
-        .{ .dst_width = 2, .dst_height = 2, .coord_mode = @backingInt(test_sut.CoordMode.asym_scale) },
+        .{ .dst_width = 2, .dst_height = 2, .coord_mode = .asym_scale },
         &ident,
     );
     try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 20, 30, 40 }, &ident);
@@ -688,7 +674,7 @@ test "OCR vertical CJK column rotates cleanly 90 degrees CCW into horizontal LTR
         20, 21,
         30, 31,
     };
-    const spec: test_sut.ImageSpec = .{ .stride_bytes = 2, .width = 2, .height = 3, .format = 1 };
+    const spec: test_sut.ImageSpec = .{ .stride_bytes = 2, .width = 2, .height = 3, .format = .gray8 };
     const crop: test_sut.Rect = .{ .x = 0, .y = 0, .width = 2, .height = 3 };
     try std.testing.expectEqual(test_sut.Rotation.ccw_90, test_sut.suggestVerticalRotation(crop));
 
@@ -700,8 +686,8 @@ test "OCR vertical CJK column rotates cleanly 90 degrees CCW into horizontal LTR
         .{
             .dst_width = 3,
             .dst_height = 2,
-            .rotation = @backingInt(test_sut.Rotation.ccw_90),
-            .coord_mode = @backingInt(test_sut.CoordMode.align_corners),
+            .rotation = .ccw_90,
+            .coord_mode = .align_corners,
         },
         &ccw,
     );
@@ -716,8 +702,8 @@ test "OCR vertical CJK column rotates cleanly 90 degrees CCW into horizontal LTR
         .{
             .dst_width = 3,
             .dst_height = 2,
-            .rotation = @backingInt(test_sut.Rotation.cw_90),
-            .coord_mode = @backingInt(test_sut.CoordMode.align_corners),
+            .rotation = .cw_90,
+            .coord_mode = .align_corners,
         },
         &cw,
     );
@@ -731,8 +717,8 @@ test "OCR vertical CJK column rotates cleanly 90 degrees CCW into horizontal LTR
         .{
             .dst_width = 2,
             .dst_height = 3,
-            .rotation = @backingInt(test_sut.Rotation.rot_180),
-            .coord_mode = @backingInt(test_sut.CoordMode.align_corners),
+            .rotation = .rot_180,
+            .coord_mode = .align_corners,
         },
         &r180,
     );
@@ -741,13 +727,13 @@ test "OCR vertical CJK column rotates cleanly 90 degrees CCW into horizontal LTR
 
 test "OCR channel conversion handles gray8 <-> rgb888 deterministically" {
     const gray = [_]u8{ 0, 128, 255, 64 };
-    const gray_spec: test_sut.ImageSpec = .{ .stride_bytes = 2, .width = 2, .height = 2, .format = 1 };
+    const gray_spec: test_sut.ImageSpec = .{ .stride_bytes = 2, .width = 2, .height = 2, .format = .gray8 };
     var rgb_out: [12]u8 = @splat(0);
     _ = try test_sut.resizeCropRotateU8(
         &gray,
         gray_spec,
         .{ .x = 0, .y = 0, .width = 2, .height = 2 },
-        .{ .dst_width = 2, .dst_height = 2, .dst_format = @backingInt(test_sut.PixelFormat.rgb888) },
+        .{ .dst_width = 2, .dst_height = 2, .dst_format = .rgb888 },
         &rgb_out,
     );
     try std.testing.expectEqualSlices(
@@ -756,7 +742,7 @@ test "OCR channel conversion handles gray8 <-> rgb888 deterministically" {
         &rgb_out,
     );
 
-    const rgb_spec: test_sut.ImageSpec = .{ .stride_bytes = 6, .width = 2, .height = 2, .format = 3 };
+    const rgb_spec: test_sut.ImageSpec = .{ .stride_bytes = 6, .width = 2, .height = 2, .format = .rgb888 };
     const rgb_in = [_]u8{
         255, 0, 0,   0,   255, 0,
         0,   0, 255, 200, 200, 200,
@@ -766,7 +752,7 @@ test "OCR channel conversion handles gray8 <-> rgb888 deterministically" {
         &rgb_in,
         rgb_spec,
         .{ .x = 0, .y = 0, .width = 2, .height = 2 },
-        .{ .dst_width = 2, .dst_height = 2, .dst_format = @backingInt(test_sut.PixelFormat.gray8) },
+        .{ .dst_width = 2, .dst_height = 2, .dst_format = .gray8 },
         &gray_out,
     );
     // BT.601 integer luma: R->(77*255+128)>>8=77, G->149, B->29, (200,200,200)->200.
@@ -791,8 +777,8 @@ test "OCR SIMD vector path matches scalar normalization bit-for-bit across sizes
     var scalar_out: [64]i8 = undefined;
     var simd_out: [64]i8 = undefined;
     for (lengths) |n| {
-        const s_len = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], 1, quant, scalar_out[0..n], false);
-        const v_len = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], 1, quant, simd_out[0..n], true);
+        const s_len = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], .gray8, quant, scalar_out[0..n], false);
+        const v_len = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], .gray8, quant, simd_out[0..n], true);
         try std.testing.expectEqual(n, s_len);
         try std.testing.expectEqual(n, v_len);
         try std.testing.expectEqualSlices(i8, scalar_out[0..n], simd_out[0..n]);
@@ -800,8 +786,8 @@ test "OCR SIMD vector path matches scalar normalization bit-for-bit across sizes
 
     const rgb_lengths = [_]usize{ 3, 6, 12, 15, 24, 39, 63 };
     for (rgb_lengths) |n| {
-        _ = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], 3, quant, scalar_out[0..n], false);
-        _ = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], 3, quant, simd_out[0..n], true);
+        _ = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], .rgb888, quant, scalar_out[0..n], false);
+        _ = try test_sut.normalizeU8ToI8WithMode(src_buf[0..n], .rgb888, quant, simd_out[0..n], true);
         try std.testing.expectEqualSlices(i8, scalar_out[0..n], simd_out[0..n]);
     }
 
@@ -816,15 +802,15 @@ test "OCR SIMD vector path matches scalar normalization bit-for-bit across sizes
     const tie_in = [_]u8{ 0, 11, 29, 255 };
     var tie_scalar: [4]i8 = undefined;
     var tie_simd: [4]i8 = undefined;
-    _ = try test_sut.normalizeU8ToI8WithMode(&tie_in, 1, tie_q, &tie_scalar, false);
-    _ = try test_sut.normalizeU8ToI8WithMode(&tie_in, 1, tie_q, &tie_simd, true);
+    _ = try test_sut.normalizeU8ToI8WithMode(&tie_in, .gray8, tie_q, &tie_scalar, false);
+    _ = try test_sut.normalizeU8ToI8WithMode(&tie_in, .gray8, tie_q, &tie_simd, true);
     try std.testing.expectEqualSlices(i8, &[_]i8{ -10, -5, 5, 118 }, &tie_scalar);
     try std.testing.expectEqualSlices(i8, &tie_scalar, &tie_simd);
 }
 
 test "OCR end-to-end streaming preprocess produces deterministic int8 tensor vectors" {
     // 6x2 RGB gradient strip streamed through fused crop->rotate->resize->quantize (>192 bytes output).
-    const spec: test_sut.ImageSpec = .{ .stride_bytes = 18, .width = 6, .height = 2, .format = 3 };
+    const spec: test_sut.ImageSpec = .{ .stride_bytes = 18, .width = 6, .height = 2, .format = .rgb888 };
     var img: [36]u8 = undefined;
     for (&img, 0..) |*p, idx| {
         p.* = @intCast((idx * 19 + 11) % 256);
@@ -833,9 +819,9 @@ test "OCR end-to-end streaming preprocess produces deterministic int8 tensor vec
     const cfg: test_sut.PreprocessCfg = .{
         .dst_width = 10,
         .dst_height = 8,
-        .dst_format = @backingInt(test_sut.PixelFormat.rgb888),
-        .rotation = @backingInt(test_sut.Rotation.none),
-        .coord_mode = @backingInt(test_sut.CoordMode.half_pixel),
+        .dst_format = .rgb888,
+        .rotation = .none,
+        .coord_mode = .half_pixel,
     };
     const quant: test_sut.QuantParams = .{
         .mean = .{ 0.5, 0.5, 0.5 },

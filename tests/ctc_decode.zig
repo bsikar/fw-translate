@@ -100,7 +100,7 @@ test "CTC greedy decode collapses repeats across blanks and distinguishes double
     var out: [32]u8 = undefined;
     const res = try ctc.decodeF32(view, &logits, .{
         .time_steps = 7,
-        .score_mode = @backingInt(ctc.ScoreMode.logits),
+        .score_mode = .logits,
         .low_confidence_thresh_bps = 9000,
     }, &out);
     try std.testing.expectEqualStrings("baac", out[0..res.text_bytes]);
@@ -108,7 +108,7 @@ test "CTC greedy decode collapses repeats across blanks and distinguishes double
     try std.testing.expectEqual(@as(u32, 1), res.blank_frames);
     try std.testing.expectEqual(@as(u32, 0), res.unk_count);
     try std.testing.expect(res.confidence_bps >= 9900);
-    try std.testing.expectEqual(@as(u8, 0), res.low_confidence);
+    try std.testing.expectEqual(false, res.low_confidence);
 }
 
 test "CTC confidence flags low-margin lines and supports int8 stride and skip_unk" {
@@ -139,10 +139,10 @@ test "CTC confidence flags low-margin lines and supports int8 stride and skip_un
     const res_keep = try ctc.decodeI8(view, &logits_i8, 0.25, -20, .{
         .time_steps = 4,
         .class_stride = 6,
-        .score_mode = @backingInt(ctc.ScoreMode.logits),
+        .score_mode = .logits,
         .decode_flags = 0,
         .low_confidence_thresh_bps = 7500,
-        .expected_ocr_model = @backingInt(ctc.OcrModel.japanese),
+        .expected_ocr_model = .japanese,
     }, &out);
     try std.testing.expectEqualStrings("?\xe3\x81\xaf\xe3\x81\x84", out[0..res_keep.text_bytes]);
     try std.testing.expectEqual(@as(u32, 3), res_keep.emitted_tokens);
@@ -150,12 +150,12 @@ test "CTC confidence flags low-margin lines and supports int8 stride and skip_un
     try std.testing.expectEqual(@as(u32, 1), res_keep.unk_count);
     try std.testing.expect(res_keep.confidence_bps < 7500);
     try std.testing.expect(res_keep.min_token_confidence_bps < 4000);
-    try std.testing.expectEqual(@as(u8, 1), res_keep.low_confidence);
+    try std.testing.expectEqual(true, res_keep.low_confidence);
 
     const res_skip = try ctc.decodeI8(view, &logits_i8, 0.25, -20, .{
         .time_steps = 4,
         .class_stride = 6,
-        .score_mode = @backingInt(ctc.ScoreMode.logits),
+        .score_mode = .logits,
         .decode_flags = ctc.flag_skip_unk,
         .low_confidence_thresh_bps = 7500,
     }, &out);
@@ -188,26 +188,26 @@ test "CTC probs mode, all-blank frame sequence, and expNegF32 match reference ma
     var out: [16]u8 = undefined;
     const res = try ctc.decodeI8(view, &probs_i8, 0.01, -100, .{
         .time_steps = 2,
-        .score_mode = @backingInt(ctc.ScoreMode.probs),
+        .score_mode = .probs,
         .low_confidence_thresh_bps = 7500,
     }, &out);
     try std.testing.expectEqualStrings("X", out[0..res.text_bytes]);
     try std.testing.expectEqual(@as(u16, 8000), res.confidence_bps);
     try std.testing.expectEqual(@as(u16, 8000), res.min_token_confidence_bps);
-    try std.testing.expectEqual(@as(u8, 0), res.low_confidence);
+    try std.testing.expectEqual(false, res.low_confidence);
 
     // All-blank frames -> empty text, 0 confidence, low_confidence=1.
     const blank_f32 = [_]f32{ 0.99, 0.01, 0.0, 0.98, 0.01, 0.01 };
     const blank_res = try ctc.decodeF32(view, &blank_f32, .{
         .time_steps = 2,
-        .score_mode = @backingInt(ctc.ScoreMode.probs),
+        .score_mode = .probs,
         .low_confidence_thresh_bps = 7500,
     }, &out);
     try std.testing.expectEqual(@as(u32, 0), blank_res.text_bytes);
     try std.testing.expectEqual(@as(u32, 0), blank_res.emitted_tokens);
     try std.testing.expectEqual(@as(u32, 2), blank_res.blank_frames);
     try std.testing.expectEqual(@as(u16, 0), blank_res.confidence_bps);
-    try std.testing.expectEqual(@as(u8, 1), blank_res.low_confidence);
+    try std.testing.expectEqual(true, blank_res.low_confidence);
 }
 
 test "CTC decode enforces validation errors and no-write on error" {
@@ -224,10 +224,10 @@ test "CTC decode enforces validation errors and no-write on error" {
     const cfg: ctc.DecodeCfg = .{
         .time_steps = 2,
         .class_stride = 0,
-        .score_mode = 0,
+        .score_mode = .logits,
         .decode_flags = 0,
         .low_confidence_thresh_bps = 7500,
-        .expected_ocr_model = 3,
+        .expected_ocr_model = .chinese,
     };
     const logits_i8 = [_]i8{ -10, 20, -10, -10, -10, 20 };
     var out_buf = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
@@ -241,7 +241,7 @@ test "CTC decode enforces validation errors and no-write on error" {
 
     // Script mismatch fails validation without touching out_buf.
     var bad_cfg = cfg;
-    bad_cfg.expected_ocr_model = 1;
+    bad_cfg.expected_ocr_model = .korean;
     try std.testing.expectError(
         error.ValidationFailed,
         ctc.decodeI8(view, &logits_i8, 0.5, 0, bad_cfg, &out_buf),

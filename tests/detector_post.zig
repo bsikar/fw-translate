@@ -6,7 +6,9 @@
 //! and manga RTL vs webtoon TTB reading order.
 
 const std = @import("std");
-const det = @import("fw_translate").detector_post;
+const fw_translate = @import("fw_translate");
+const det = fw_translate.detector_post;
+const sidecar = fw_translate.sidecar;
 
 fn paintRect(map: []f32, w: usize, x0: usize, y0: usize, rw: usize, rh: usize, val: f32) void {
     var y = y0;
@@ -99,7 +101,7 @@ test "furigana suppression drops small strips next to kanji columns while preser
         .map_height = h,
         .page_width = 400,
         .page_height = 400,
-        .reading_order = @backingInt(det.ReadingOrder.manga_rtl),
+        .reading_order = .manga_rtl,
         .flags = det.flag_drop_furigana,
         .group_gap_pct = 150,
     }, work[0..work_bytes], &lines, &bubbles);
@@ -112,7 +114,7 @@ test "furigana suppression drops small strips next to kanji columns while preser
     // Bubble 0 (top-right): merges sibling kanji cols (x=240..310); right line comes first!
     try std.testing.expectEqual(@as(u16, 2), bubbles[0].line_count);
     try std.testing.expectEqual(@as(u16, 0), bubbles[0].first_line);
-    try std.testing.expectEqual(@as(u8, 1), bubbles[0].text_orientation);
+    try std.testing.expectEqual(sidecar.TextOrientation.vertical_rl, bubbles[0].text_orientation);
     try std.testing.expectEqual(@as(u16, 280), lines[0].x);
     try std.testing.expectEqual(@as(u16, 240), lines[1].x);
 
@@ -152,7 +154,7 @@ test "manga RTL vs webtoon TTB reading order and bubble_map grouping work determ
         .map_height = h,
         .page_width = 320,
         .page_height = 320,
-        .reading_order = @backingInt(det.ReadingOrder.manga_rtl),
+        .reading_order = .manga_rtl,
         .flags = 0,
         .max_components = 8,
     }, work[0..needed], &lines, &bubbles);
@@ -172,7 +174,7 @@ test "manga RTL vs webtoon TTB reading order and bubble_map grouping work determ
         .map_height = h,
         .page_width = 320,
         .page_height = 320,
-        .reading_order = @backingInt(det.ReadingOrder.webtoon_ttb),
+        .reading_order = .webtoon_ttb,
         .flags = 0,
         .max_components = 8,
     }, work[0..needed], &lines, &bubbles);
@@ -207,8 +209,8 @@ test "strided NHWC int8 quantization matches float post-processing and enforces 
     var work: [4096]u8 = undefined;
     try std.testing.expect(needed <= work.len);
 
-    var out_lines: [4]det.DetLine = @splat(std.mem.zeroes(det.DetLine));
-    var out_bubbles: [4]det.DetBubble = @splat(std.mem.zeroes(det.DetBubble));
+    var out_lines: [4]det.DetLine = @splat(.{});
+    var out_bubbles: [4]det.DetBubble = @splat(.{});
 
     const cfg_i8: det.DetCfg = .{
         .map_width = w,
@@ -240,8 +242,8 @@ test "strided NHWC int8 quantization matches float post-processing and enforces 
     try std.testing.expectEqual(@as(u16, 9000), out_lines[0].confidence_bps);
 
     // Cross-check against packed f32 reference
-    var f_lines: [4]det.DetLine = @splat(std.mem.zeroes(det.DetLine));
-    var f_bubbles: [4]det.DetBubble = @splat(std.mem.zeroes(det.DetBubble));
+    var f_lines: [4]det.DetLine = @splat(.{});
+    var f_bubbles: [4]det.DetBubble = @splat(.{});
     var cfg_f32 = cfg_i8;
     cfg_f32.row_stride = 0;
     cfg_f32.elem_stride = 0;

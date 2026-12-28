@@ -7,6 +7,7 @@
 const std = @import("std");
 const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 
@@ -148,9 +149,8 @@ pub const MarianHeader = struct {
 pub const MarianStats = struct {
     weight_bytes_read: u64 = 0,
     generated_tokens: u32 = 0,
-    stopped_on_eos: u8 = 0,
-    used_helium_mve: u8 = 0,
-    reserved: [2]u8 = .{ 0, 0 },
+    stopped_on_eos: bool = false,
+    used_helium_mve: bool = false,
 };
 
 /// Parsed tensor slice metadata referencing bytes inside a `TMNT` container.
@@ -673,38 +673,12 @@ fn validateSpan(off: u32, len: u32, min_off: usize, max_off: usize) Error!void {
     if (end > max_off) return Error.InvalidSize;
 }
 
-fn alignUp4(v: usize) usize {
-    return (v + 3) & ~@as(usize, 3);
-}
-
-fn checkedAdd(a: usize, b: usize) Error!usize {
-    return std.math.add(usize, a, b) catch Error.InvalidSize;
-}
-
-fn checkedMul(a: usize, b: usize) Error!usize {
-    return std.math.mul(usize, a, b) catch Error.InvalidSize;
-}
-
-fn readU16(buf: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, buf[off..][0..2], .little);
-}
-
-fn readU32(buf: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, buf[off..][0..4], .little);
-}
-
-fn readF32(buf: []const u8, off: usize) f32 {
-    return @bitCast(readU32(buf, off));
-}
-
-fn writeU16(buf: []u8, off: usize, v: u16) void {
-    std.mem.writeInt(u16, buf[off..][0..2], v, .little);
-}
-
-fn writeU32(buf: []u8, off: usize, v: u32) void {
-    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
-}
-
-fn writeF32(buf: []u8, off: usize, v: f32) void {
-    writeU32(buf, off, @bitCast(v));
-}
+const alignUp4 = util.alignUp4;
+const checkedAdd = util.checkedAddSize;
+const checkedMul = util.checkedMulSize;
+const readU16 = util.readU16;
+const readU32 = util.readU32;
+const readF32 = util.readF32;
+const writeU16 = util.writeU16;
+const writeU32 = util.writeU32;
+const writeF32 = util.writeF32;

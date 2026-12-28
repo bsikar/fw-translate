@@ -22,15 +22,15 @@ test "detector preprocessing CRC and post-processing extract lines from real int
         .stride_bytes = @as(u32, dg.src_width) * 3,
         .width = dg.src_width,
         .height = dg.src_height,
-        .format = @backingInt(ocr.PixelFormat.rgb888),
+        .format = .rgb888,
     };
     const crop: ocr.Rect = .{ .x = dg.crop_x, .y = dg.crop_y, .width = dg.crop_w, .height = dg.crop_h };
     const cfg: ocr.PreprocessCfg = .{
         .dst_width = 256,
         .dst_height = 256,
-        .dst_format = @backingInt(ocr.PixelFormat.rgb888),
-        .rotation = @backingInt(ocr.Rotation.none),
-        .coord_mode = @backingInt(ocr.CoordMode.half_pixel),
+        .dst_format = .rgb888,
+        .rotation = .none,
+        .coord_mode = .half_pixel,
     };
     const quant: ocr.QuantParams = .{
         .mean = .{ 0.485, 0.456, 0.406 },
@@ -52,14 +52,14 @@ test "detector preprocessing CRC and post-processing extract lines from real int
     defer std.testing.allocator.free(work_buf);
     @memset(work_buf, 0);
 
-    var lines: [32]det.DetLine = @splat(std.mem.zeroes(det.DetLine));
-    var bubbles: [16]det.DetBubble = @splat(std.mem.zeroes(det.DetBubble));
+    var lines: [32]det.DetLine = @splat(.{});
+    var bubbles: [16]det.DetBubble = @splat(.{});
     const det_cfg: det.DetCfg = .{
         .map_width = 256,
         .map_height = 256,
         .page_width = 256,
         .page_height = 256,
-        .reading_order = @backingInt(det.ReadingOrder.manga_rtl),
+        .reading_order = .manga_rtl,
         .flags = det.flag_drop_furigana,
         .max_components = max_comps,
     };
@@ -90,15 +90,15 @@ test "recognizer preprocessing CRC and CTC int8 decoding match golden UTF-8 outp
             .stride_bytes = @as(u32, rg.src_width) * 3,
             .width = rg.src_width,
             .height = rg.src_height,
-            .format = @backingInt(ocr.PixelFormat.rgb888),
+            .format = .rgb888,
         };
         const crop: ocr.Rect = .{ .x = rg.crop_x, .y = rg.crop_y, .width = rg.crop_w, .height = rg.crop_h };
         const cfg: ocr.PreprocessCfg = .{
             .dst_width = rg.dst_width,
             .dst_height = rg.dst_height,
-            .dst_format = @backingInt(ocr.PixelFormat.rgb888),
-            .rotation = if (rg.vertical_ccw90) @backingInt(ocr.Rotation.ccw_90) else @backingInt(ocr.Rotation.none),
-            .coord_mode = @backingInt(ocr.CoordMode.half_pixel),
+            .dst_format = .rgb888,
+            .rotation = if (rg.vertical_ccw90) .ccw_90 else .none,
+            .coord_mode = .half_pixel,
         };
         const quant: ocr.QuantParams = .{
             .mean = .{ 0.5, 0.5, 0.5 },
@@ -120,8 +120,8 @@ test "recognizer preprocessing CRC and CTC int8 decoding match golden UTF-8 outp
         const ctc_cfg: ctc.DecodeCfg = .{
             .time_steps = rg.out_steps,
             .class_stride = rg.out_classes,
-            .score_mode = @backingInt(ctc.ScoreMode.logits),
-            .expected_ocr_model = rg.ocr_model,
+            .score_mode = .logits,
+            .expected_ocr_model = @fromBackingInt(@intCast(rg.ocr_model)),
         };
         var out_utf8: [256]u8 = undefined;
         const res = try ctc.decodeI8(view, logits, rg.out_scale, rg.out_zp, ctc_cfg, &out_utf8);

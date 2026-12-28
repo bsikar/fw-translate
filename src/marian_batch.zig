@@ -145,8 +145,8 @@ pub fn batchDecode(
                     mem.finished_toks[s * plan.max_tgt ..][0..done_info.out_len];
                 @memcpy(out_tgt_pool[tgt_start .. tgt_start + done_info.out_len], tok_src);
                 jobs[jidx].out_len = @intCast(done_info.out_len);
-                jobs[jidx].stopped_on_eos = if (done_info.stopped_eos) 1 else 0;
-                jobs[jidx].completed = 1;
+                jobs[jidx].stopped_on_eos = done_info.stopped_eos;
+                jobs[jidx].completed = true;
                 total_gen_tokens += done_info.out_len;
                 completed_jobs += 1;
                 slots[s].active = false;
@@ -159,7 +159,6 @@ pub fn batchDecode(
         .completed_jobs = @intCast(completed_jobs),
         .decoder_steps = @intCast(decoder_steps),
         .total_generated_tokens = @intCast(total_gen_tokens),
-        .used_helium_mve = if (ops.hasHeliumMve()) 1 else 0,
-        .reserved = .{ 0, 0, 0 },
+        .used_helium_mve = ops.hasHeliumMve(),
     };
 }

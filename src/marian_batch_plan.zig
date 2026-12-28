@@ -7,6 +7,7 @@
 const std = @import("std");
 const cont = @import("marian_container.zig");
 const err_mod = @import("err.zig");
+const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 pub const TmntView = cont.TmntView;
@@ -26,7 +27,6 @@ pub const MarianBatchCfg = struct {
     flags: u16 = 0,
     batch_size: u8 = 1,
     beam_width: u8 = 1,
-    reserved: [4]u8 = .{ 0, 0, 0, 0 },
 };
 
 /// Batch decode job descriptor.
@@ -36,9 +36,8 @@ pub const MarianBatchJob = struct {
     tgt_off: u32 = 0,
     tgt_cap: u32 = 0,
     out_len: u32 = 0,
-    stopped_on_eos: u8 = 0,
-    completed: u8 = 0,
-    reserved: [2]u8 = .{ 0, 0 },
+    stopped_on_eos: bool = false,
+    completed: bool = false,
 };
 
 /// Batch decode summary statistics.
@@ -47,8 +46,7 @@ pub const MarianBatchStats = struct {
     completed_jobs: u32 = 0,
     decoder_steps: u32 = 0,
     total_generated_tokens: u32 = 0,
-    used_helium_mve: u8 = 0,
-    reserved: [3]u8 = .{ 0, 0, 0 },
+    used_helium_mve: bool = false,
 };
 
 /// Partitioned aligned workspace plan for batched decoding.
@@ -352,10 +350,5 @@ fn takeSlice(comptime T: type, pool: []T, cursor: *usize, n: usize) []T {
     return pool[start..cursor.*];
 }
 
-fn checkedMul(a: usize, b: usize) Error!usize {
-    return std.math.mul(usize, a, b) catch Error.OutOfRange;
-}
-
-fn checkedAdd(a: usize, b: usize) Error!usize {
-    return std.math.add(usize, a, b) catch Error.OutOfRange;
-}
+const checkedMul = util.checkedMulRange;
+const checkedAdd = util.checkedAddRange;

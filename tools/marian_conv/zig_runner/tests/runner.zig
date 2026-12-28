@@ -4,16 +4,12 @@
 //! Unit and integration tests for `marian_zig_runner`.
 
 const std = @import("std");
+const fw = @import("fw_translate");
 const runner = @import("runner");
 const tool_options = @import("tool_options");
 
-fn writeU16(buf: []u8, off: usize, v: u16) void {
-    std.mem.writeInt(u16, buf[off..][0..2], v, .little);
-}
-
-fn writeU32(buf: []u8, off: usize, v: u32) void {
-    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
-}
+const writeU16 = fw.util.writeU16;
+const writeU32 = fw.util.writeU32;
 
 fn writeI8(buf: []u8, off: usize, v: i8) void {
     buf[off] = @bitCast(v);
