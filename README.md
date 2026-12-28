@@ -24,7 +24,7 @@ targeting embedded Cortex-M85 / Ethos-U55 and host builds.
 Fetch in `build.zig.zon`:
 
 ```bash
-zig fetch --save https://github.com/bsikar/fw-translate/archive/refs/heads/main.tar.gz
+zig fetch --save https://github.com/bsikar/fw-translate/archive/refs/tags/v0.1.0.tar.gz
 ```
 
 Wire in `build.zig`:
