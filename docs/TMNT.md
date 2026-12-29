@@ -1,20 +1,20 @@
-# TMNT / TVOC / TSLT -- Bergamot Marian Translation Containers
+# TMNT -- Unified Bergamot Marian Translation Container (with Embedded TVOC & TSLT)
 
-**Magic:** `TMNT` (`0x544E4D54`), `TVOC` (`0x434F5654`), `TSLT` (`0x544C5354`) &nbsp;|&nbsp;
+**Magic:** `TMNT` (`0x544E4D54`) embedding `TVOC` (`0x434F5654`) and `TSLT` (`0x544C5354`) &nbsp;|&nbsp;
 **Version:** `1` &nbsp;|&nbsp;
 **Endianness:** Little-endian &nbsp;|&nbsp;
 **Producer:** `tools/marian_conv` &nbsp;|&nbsp;
-**Consumer:** `fw_translate` (`src/marian_container.zig`, `src/vocab.zig`, `src/marian.zig`, `src/marian_batch.zig`)
+**Consumer:** `fw_translate` (`src/marian_container.zig`, `src/vocab.zig`, `src/tokenizer.zig`, `src/marian.zig`, `src/marian_batch.zig`)
 
-`TMNT`, `TVOC`, and `TSLT` are the three read-only binary containers that move Mozilla Bergamot
-(Firefox Translations) neural machine translation models, SentencePiece vocabularies, and lexical
-shortlists from the host converter toolchain onto Cortex-M85 XIP flash or SDRAM without dynamic
-allocation or target-side model parsing.
+`TMNT` is the unified read-only binary container that moves Mozilla Bergamot (Firefox Translations)
+neural machine translation models, their SentencePiece vocabularies (`TVOC`), and their lexical
+shortlists (`TSLT`) from the host converter toolchain onto Cortex-M85 XIP flash or SDRAM as a
+single `.tmnt` file with zero dynamic allocation and zero target-side model parsing.
 
-> **One-sentence summary.** *`TVOC` stores a CRC-32-verified SentencePiece vocabulary and sorted
-> prefix table; `TSLT` stores a CSR lexical shortlist seeded with `first_k` frequent targets; and
-> `TMNT` binds affine `int8` weight matrices, `float32` biases/LayerNorm/sinusoidal positions, and
-> an optional trailing `TSLT` payload behind separate metadata and weight-payload CRC-32 checks.*
+> **One-sentence summary.** *A single `.tmnt` file packs affine `int8` weight matrices, `float32`
+> biases/LayerNorm/sinusoidal positions, an embedded `TVOC` SentencePiece vocabulary (`0x38`/`0x3C`),
+> and an embedded `TSLT` CSR lexical shortlist (`0x40`/`0x44`) behind separate metadata and full-payload
+> CRC-32 checks.*
 
 ---
 
@@ -25,17 +25,21 @@ On host builds (`tools/marian_conv`), Bergamot upstream archives (`model.<pair>.
 pinned Firefox Remote Settings manifests and compiled into deterministic host-independent binary
 containers:
 
-- **`TVOC` (`.tvoc`)** packs SentencePiece Unigram (or BPE) pieces, log-probability scores,
-  piece kind tags, normalization flags, and a pre-sorted UTF-8 index permutation.
-- **`TSLT` (`.tslt`)** packs Bergamot's `BinaryShortlist` (`first_k` common targets plus sparse
-  source-token -> deduplicated target-ID candidate rows) as a `u32` CSR array.
-- **`TMNT` (`.tmnt`)** packs ordered tensor descriptors (`[out, in]` `int8` `intgemm8` weights with
-  `scale = 1.0 / quantMult`, `float32` vectors and optional sinusoidal position matrix) plus an
-  optional embedded copy of `TSLT` at the tail of the payload.
+- **`TMNT` (`.tmnt`)** is the sole runtime NMT file emitted by `marian_conv convert` by default.
+  It packs ordered tensor descriptors (`[out, in]` `int8` `intgemm8` weights with
+  `scale = 1.0 / quantMult`, `float32` vectors and optional sinusoidal position matrix) followed by
+  two optional embedded trailing payloads covered by `payload_crc32`:
+  - **Embedded `TVOC` (`0x38`/`0x3C`)**: SentencePiece Unigram (or BPE) pieces, log-probability
+    scores, piece kind tags, normalization flags, and a pre-sorted UTF-8 index permutation.
+  - **Embedded `TSLT` (`0x40`/`0x44`)**: Bergamot's `BinaryShortlist` (`first_k` common targets
+    plus sparse source-token -> deduplicated target-ID candidate rows) as a `u32` CSR array.
 
-On target (`fw_translate`), `tokenizer.TvocView.open()` and `marian.TmntView.open()`
-borrow caller-provided flash/XIP pointers directly with zero heap allocation. No descriptor table
-resorting, quantization scaling discovery, or protobuf decoding runs on target.
+On target (`fw_translate`), `marian.TmntView.open()` borrows caller-provided flash/XIP pointers
+directly with zero heap allocation, and exposes `TmntView.vocabView()` (returning a validated
+`tokenizer.TvocView` over the embedded `TVOC` slice) alongside `TmntView.shortlistView()`.
+`tokenizer.TvocView.open(slice)` also remains usable directly on any standalone or sliced `TVOC`
+buffer. No descriptor table resorting, quantization scaling discovery, or protobuf decoding runs
+on target.
 
 @dot
 digraph tmnt_pipeline {
@@ -77,7 +81,8 @@ in Python and `std.hash.Crc32` in Zig):
   field at offset `0x0C` treated as zero.
 - **`TMNT` Two-Stage CRC-32:**
   1. `payload_crc32` (`0x10`) is computed over `[weights_off .. total_bytes)` (which includes all
-     tensor payloads, alignment padding inside the payload region, and the optional embedded `TSLT`).
+     tensor payloads, alignment padding inside the payload region, and the optional embedded `TVOC`
+     and `TSLT` sections).
   2. With `payload_crc32` already stamped at `0x10` and `meta_crc32` (`0x0C`) zeroed, `meta_crc32`
      is computed over `[0 .. 84 + tensor_count * 24)`.
   This lets fast startup paths call `marian.TmntView.open(bytes, 0)`
@@ -112,13 +117,13 @@ in Python and `std.hash.Crc32` in Zig):
 | `0x2C` | `u32` | `eos_id` | End-of-sequence token ID (`< vocab_size`). |
 | `0x30` | `u32` | `pad_id` | Padding token ID (`< vocab_size`). |
 | `0x34` | `f32` | `ln_eps` | LayerNorm epsilon (`1e-6` for Marian/Bergamot, finite `> 0`). |
-| `0x38` | `u32` | `reserved_a` | Must be `0`. |
-| `0x3C` | `u32` | `reserved_b` | Must be `0`. |
-| `0x40` | `u32` | `shortlist_off` | Byte offset of embedded `TSLT`, or `0` if absent. |
+| `0x38` | `u32` | `vocab_off` | Byte offset of embedded `TVOC` (`>= weights_off + weights_bytes`), or `0` if absent. |
+| `0x3C` | `u32` | `vocab_bytes` | Byte length of embedded `TVOC`, or `0` if absent. |
+| `0x40` | `u32` | `shortlist_off` | 4-byte-aligned byte offset of embedded `TSLT`, or `0` if absent. |
 | `0x44` | `u32` | `shortlist_bytes` | Byte length of embedded `TSLT`, or `0` if absent. |
 | `0x48` | `u32` | `tensor_count` | Expected slot count (`8 + 16*num_enc_layers + dec_stride*num_dec_layers`). |
 | `0x4C` | `u32` | `weights_off` | `align_up4(84 + tensor_count * 24)`. |
-| `0x50` | `u32` | `weights_bytes` | Byte span from `weights_off` to start of `TSLT` (or `total_bytes`). |
+| `0x50` | `u32` | `weights_bytes` | Byte span from `weights_off` to start of trailing embedded sections (or `total_bytes`). |
 
 ### 3.2 `model_flags` Bitmask
 
@@ -211,7 +216,7 @@ The sorted index table at `sorted_index_off` holds `vocab_size` `u32` token IDs 
 | `0x10` | `u32[V+1]` | `row_offsets` | Non-decreasing CSR row offsets (`offsets[0] == 0`, `offsets[V] == total_entries`). |
 | `...` | `u32[E]` | `target_ids` | Deduplicated target vocabulary IDs (`< vocab_size`). |
 
-Total `TSLT` length is strictly `16 + (vocab_size + 1 + total_entries) * 4` bytes. When `TMNT.shortlist_bytes > 0`, `TMNT.shortlist_off` points immediately after `weights_off + weights_bytes` and is covered by `TMNT.payload_crc32`.
+Total `TSLT` length is strictly `16 + (vocab_size + 1 + total_entries) * 4` bytes. When embedded in `TMNT`, `TVOC` (`0x38`/`0x3C`) sits at `weights_off + weights_bytes` and `TSLT` (`0x40`/`0x44`) sits at `align_up4(vocab_off + vocab_bytes)` (or `weights_off + weights_bytes` when `vocab_bytes == 0`); both sections are non-overlapping and covered by `TMNT.payload_crc32`.
 
 ---
 
@@ -223,7 +228,7 @@ Total `TSLT` length is strictly `16 + (vocab_size + 1 + total_entries) * 4` byte
 2. Non-zero finite `ln_eps` and descriptor scales, `offset % 4 == 0`, and non-overlapping payload bounds inside `[weights_off .. weights_off + weights_bytes)`.
 3. Expected slot count matching `num_enc_layers`, `num_dec_layers`, and `flag_decoder_ssru`.
 4. `TSLT` `first_k <= vocab_size`, monotonic `row_offsets`, and all `target_ids < vocab_size`.
-5. `TVOC` valid UTF-8 on all non-unused pieces, uppercase `<0xHH>` syntax on `byte` pieces, `unk_id` piece kind `unknown`, and strict ascending `(utf8, id)` order on `sorted_index`.
+5. `TVOC` valid UTF-8 on all non-unused pieces, uppercase `<0xHH>` syntax on `byte` pieces, `unk_id` piece kind `unknown`, strict ascending `(utf8, id)` order on `sorted_index`, and (when embedded via `TmntView.vocabView()`) `TVOC.vocab_size == TMNT.vocab_size` with non-overlapping `vocab`/`shortlist` spans.
 6. CRC-32 match (`TVOC` unconditionally; `TMNT` `meta_crc32` always, `payload_crc32` when `open_verify_payload` is set).
 
 ---

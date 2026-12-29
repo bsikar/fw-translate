@@ -320,3 +320,116 @@ def build_pruned_vocab(
     keep_ids = [0] + [idx for idx in range(1, len(full_tokens)) if full_tokens[idx] in want]
     pruned = [full_tokens[idx] for idx in keep_ids]
     return full_tokens, keep_ids, pruned
+
+
+NPUB_MAGIC = 0x3155_504E  # "NPU1" little-endian
+NPUB_VERSION = 1
+NPUB_HEADER_BYTES = 32
+NPUB_REGION_DESC_BYTES = 16
+NPUB_MAX_REGIONS = 8
+NPUB_ROLE_OTHER = 4
+NPUB_RFLAG_BAKED = 0x1
+NPUB_RFLAG_ALIAS = 0x2
+_FNV_OFFSET = 0x811C_9DC5
+_FNV_PRIME = 0x0100_0193
+
+
+def _npub_fnv1a32(data: bytes) -> int:
+    digest = _FNV_OFFSET
+    for b in data:
+        digest = ((digest ^ b) * _FNV_PRIME) & 0xFFFF_FFFF
+    return digest
+
+
+def embed_tchr_in_npub(npub_bytes: bytes, tchr_bytes: bytes) -> bytes:
+    """Embed a validated `TCHR` charset payload as a `BAKED` `role=other` region in `NPU1`."""
+    decode_tchr(tchr_bytes)
+    if len(npub_bytes) < NPUB_HEADER_BYTES:
+        msg = "truncated .npub header"
+        raise ValueError(msg)
+    magic, version, old_total, old_regions, old_cmd_off, cmd_len, accel_macs, old_fnv = (
+        struct.unpack_from("<8I", npub_bytes, 0)
+    )
+    if magic != NPUB_MAGIC or version != NPUB_VERSION:
+        msg = f"invalid NPU1 header: magic=0x{magic:08x} version={version}"
+        raise ValueError(msg)
+    if old_total < NPUB_HEADER_BYTES or old_total > len(npub_bytes):
+        msg = f"invalid NPU1 total_bytes={old_total}"
+        raise ValueError(msg)
+    if old_regions >= NPUB_MAX_REGIONS:
+        msg = f"cannot embed TCHR: .npub already has {old_regions} regions (max {NPUB_MAX_REGIONS})"
+        raise ValueError(msg)
+    if _npub_fnv1a32(npub_bytes[NPUB_HEADER_BYTES:old_total]) != old_fnv:
+        msg = "input .npub FNV-1a checksum mismatch"
+        raise ValueError(msg)
+
+    old_table_end = NPUB_HEADER_BYTES + old_regions * NPUB_REGION_DESC_BYTES
+    if old_table_end > old_total or old_cmd_off < old_table_end or old_cmd_off + cmd_len > old_total:
+        msg = "invalid NPU1 table/cmd bounds"
+        raise ValueError(msg)
+
+    shift = NPUB_REGION_DESC_BYTES
+    payload = npub_bytes[old_table_end:old_total]
+    new_table_end = old_table_end + shift
+    shifted_end = new_table_end + len(payload)
+    aligned_tchr_off = (shifted_end + 3) & ~3
+    pad_len = aligned_tchr_off - shifted_end
+    new_total = aligned_tchr_off + len(tchr_bytes)
+
+    descs = bytearray()
+    for i in range(old_regions):
+        role, flags, size_bytes, data_off = struct.unpack_from(
+            "<4I", npub_bytes, NPUB_HEADER_BYTES + i * NPUB_REGION_DESC_BYTES
+        )
+        new_off = (data_off + shift) if (flags & NPUB_RFLAG_BAKED) != 0 else data_off
+        descs.extend(struct.pack("<4I", role, flags, size_bytes, new_off))
+    descs.extend(struct.pack("<4I", NPUB_ROLE_OTHER, NPUB_RFLAG_BAKED, len(tchr_bytes), aligned_tchr_off))
+
+    body = bytes(descs) + payload + bytes(pad_len) + tchr_bytes
+    digest = _npub_fnv1a32(body)
+    header = struct.pack(
+        "<8I",
+        NPUB_MAGIC,
+        NPUB_VERSION,
+        new_total,
+        old_regions + 1,
+        old_cmd_off + shift,
+        cmd_len,
+        accel_macs,
+        digest,
+    )
+    return header + body
+
+
+def extract_tchr_from_npub(npub_bytes: bytes) -> TchrTable:
+    """Extract and validate an embedded `TCHR` charset from an `NPU1` recognizer container."""
+    if len(npub_bytes) < NPUB_HEADER_BYTES:
+        msg = "truncated .npub header"
+        raise ValueError(msg)
+    magic, version, total_bytes, region_count, _, _, _, expected_fnv = struct.unpack_from(
+        "<8I", npub_bytes, 0
+    )
+    if magic != NPUB_MAGIC or version != NPUB_VERSION:
+        msg = f"invalid NPU1 header: magic=0x{magic:08x} version={version}"
+        raise ValueError(msg)
+    if total_bytes < NPUB_HEADER_BYTES or total_bytes > len(npub_bytes):
+        msg = "invalid NPU1 total_bytes"
+        raise ValueError(msg)
+    if _npub_fnv1a32(npub_bytes[NPUB_HEADER_BYTES:total_bytes]) != expected_fnv:
+        msg = "NPU1 FNV-1a checksum mismatch"
+        raise ValueError(msg)
+
+    for i in range(region_count):
+        role, flags, size_bytes, data_off = struct.unpack_from(
+            "<4I", npub_bytes, NPUB_HEADER_BYTES + i * NPUB_REGION_DESC_BYTES
+        )
+        if (
+            role == NPUB_ROLE_OTHER
+            and (flags & NPUB_RFLAG_BAKED) != 0
+            and size_bytes >= TCHR_HEADER_BYTES
+            and data_off + size_bytes <= total_bytes
+            and struct.unpack_from("<I", npub_bytes, data_off)[0] == TCHR_MAGIC
+        ):
+            return decode_tchr(npub_bytes[data_off : data_off + size_bytes])
+    msg = "no embedded TCHR region found in NPU1 container"
+    raise ValueError(msg)

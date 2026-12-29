@@ -20,7 +20,11 @@ versions.
 Because the reader validates a single 96-byte versioned header, fixed-width
 page and bubble tables, a compact `u16` line-break table, and one UTF-8
 text pool with a whole-file CRC-32 check, opening and rendering a chapter
-sidecar takes zero heap allocation and zero text-format parsing.
+sidecar takes zero heap allocation and zero text-format parsing. The same
+container also serves as the resumable background-job checkpoint format when
+`flag_in_progress` (`0x0001`) is set, eliminating separate checkpoint table
+definitions. Per-series glossaries live alongside sidecars as plain UTF-8 TSV
+(`source\ttarget\n`, optional `#` comments).
 
 If you stop reading here: *`TRN1` is a little-endian, CRC-32-checked
 sidecar keyed by chapter hash and model versions that lets the e-reader
@@ -83,6 +87,9 @@ header and all four section byte lengths.
   | line_break_table: u16[line_break_count] (2 B each) |
   +----------------------------------------------------+
   | text_pool: u8[text_pool_bytes] (UTF-8 bytes)       |
+  +----------------------------------------------------+
+  | resume_trailer: u8[trailer_bytes] (only when       |
+  |   flags & flag_in_progress != 0; 0 bytes finalized)|
   +----------------------------------------------------+  total_bytes
 ```
 
@@ -92,7 +99,7 @@ header and all four section byte lengths.
 |--------|-------|-------|-------------------------|
 | `0x00` | `u32` | `magic` | `0x314E5254` (bytes `"TRN1"`). |
 | `0x04` | `u16` | `format_version` | Must be `1`. |
-| `0x06` | `u16` | `flags` | Bitmask; reserved, must be `0` in v1. |
+| `0x06` | `u16` | `flags` | Bitmask: `0x0000` = finalized sidecar, `0x0001` = `flag_in_progress` resumable checkpoint; bits `1..15` must be `0`. |
 | `0x08` | `u32` | `total_bytes` | Exact byte length of the full sidecar; `>= 96`. |
 | `0x0C` | `u32` | `file_crc32` | IEEE 802.3 CRC-32 over `[0..total_bytes)` with bytes `[0x0C..0x10)` zeroed. |
 | `0x10` | `u8[32]` | `chapter_hash` | SHA-256 digest of the source chapter content. |
@@ -102,12 +109,16 @@ header and all four section byte lengths.
 | `0x3C` | `u32` | `glossary_revision` | Per-series glossary revision (`0` if unused). |
 | `0x40` | `u8` | `source_lang` | `0=unknown`, `1=korean`, `2=japanese`, `3=chinese`. |
 | `0x41` | `u8[3]` | `reserved0` | Must be zero (`{0, 0, 0}`). |
-| `0x44` | `u16` | `page_count` | Number of `PageEntry` records (`0..65535`). |
-| `0x46` | `u16` | `reserved1` | Must be `0`. |
-| `0x48` | `u32` | `bubble_count` | Total `BubbleRecord` entries across all pages. |
+| `0x44` | `u16` | `page_count` | Number of `PageEntry` records present (`pages_ocr_done` when `flag_in_progress` is set). |
+| `0x46` | `u16` | `total_page_count` | Finalized (`flags == 0`): must be `0`. In-progress (`flag_in_progress`): total chapter pages (`>= page_count`). |
+| `0x48` | `u32` | `bubble_count` | Total `BubbleRecord` entries across all `page_count` pages. |
 | `0x4C` | `u32` | `line_break_count` | Total `u16` entries in `line_break_table`. |
 | `0x50` | `u32` | `text_pool_bytes` | Exact byte length of `text_pool`. |
-| `0x54` | `u8[12]` | `reserved2` | Must be all zeros in v1. |
+| `0x54` | `u16` | `pages_translated_done` | Finalized: `0`. In-progress: leading pages `[0..pages_translated_done)` translated & fitted (`<= page_count`, next page index for translation). |
+| `0x56` | `u8` | `resume_stage` | Finalized: `0`. In-progress: active stage (`1=detect_ocr`, `2=lang_glossary`, `3=translate_fit`, `4=commit_sidecar`). |
+| `0x57` | `u8` | `resume_meta` | Finalized: `0`. In-progress: bits `0..1`=`lang_hint`, bits `2..3`=`trigger`, bit `4`=`unread`, bits `5..7`=`0`. |
+| `0x58` | `u32` | `checkpoint_seq` | Finalized: `0`. In-progress: monotonic non-zero checkpoint sequence. |
+| `0x5C` | `u32` | `resume_trailer_bytes` | Finalized: `0`. In-progress: byte length of trailing resume payload (`[title_id:u32, chapter_order:u32, glossary_tsv:u8[]]`). |
 
 ### 3.2 `PageEntry` (12 bytes per page)
 
@@ -184,9 +195,13 @@ duplicates.
 
 ### Opening and invalidation (`SidecarView.open`, `matchesKey`)
 
-1. Check `bytes.len >= 96`, `magic == "TRN1"`, `format_version == 1`, `flags == 0`,
-   reserved bytes all zero, non-zero model versions, valid `source_lang`, and
-   `total_bytes == bytes.len`.
+1. Check `bytes.len >= 96`, `magic == "TRN1"`, `format_version == 1`,
+   `(flags & ~flag_in_progress) == 0`, reserved/in-progress header invariants,
+   non-zero model versions, valid `source_lang`, and `total_bytes == bytes.len`.
+   When `flag_in_progress` is set, pages `[0..pages_translated_done)` must carry
+   valid English text and line breaks while pages `[pages_translated_done..page_count)`
+   must carry valid OCR source text with zeroed English/line-break fields.
+   `overlay.renderPage()` rejects any `TRN1` with `flag_in_progress` set.
 2. Recompute exact `96 + page_count*12 + bubble_count*44 + line_break_count*2 + text_pool_bytes`
    with overflow checks and verify equality with `total_bytes`.
 3. Verify IEEE CRC-32 with `[0x0C..0x10)` treated as `0`.
@@ -255,7 +270,9 @@ wrapped across `2` lines (`"Hi "` and `"there"`, end offsets `[3, 8]` at font si
 ## 8. Versioning
 
 - Minor backward-incompatible layout changes increment `format_version`.
-  v1 readers accept only `format_version == 1` and `flags == 0`.
+  v1 readers accept `format_version == 1` with `flags == 0` (finalized) or
+  `flags == flag_in_progress` (`0x0001`, resumable checkpoint). Finalized
+  sidecars remain 100% bit-identical to initial v1.
 - Model upgrades do not require changing `format_version`: updating
   `detector_model_version`, `ocr_model_version`, `nmt_model_version`, or
   `glossary_revision` automatically invalidates prior `TRN1` files via

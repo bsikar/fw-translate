@@ -236,12 +236,18 @@ def test_parsers_convert_determinism_and_pin_enforcement(tmp_path: Path) -> None
         meta_a["marian_version"] == "v1.12.14", f"unexpected version {meta_a['marian_version']}"
     )
 
+    # Unified .tmnt carries weights + embedded TVOC + embedded TSLT; no standalone sidecars by default.
+    _require(not (out_a / "koen.tvoc").exists(), "unexpected standalone .tvoc emitted by default")
+    _require(not (out_a / "koen.tslt").exists(), "unexpected standalone .tslt emitted by default")
+
     runner = TmntRunner((out_a / "koen.tmnt").read_bytes())
     expect_flags = TMNT_FLAG_DECODER_SSRU | TMNT_FLAG_TIED_EMBED | TMNT_FLAG_ZERO_BOS
     _require((runner.model_flags & expect_flags) == expect_flags, "missing expected TMNT flags")
     _require(runner.shortlist_first_k == 1, "shortlist_first_k mismatch")
 
-    tok = TvocReader.open((out_a / "koen.tvoc").read_bytes())
+    tok = runner.vocab_reader()
+    _require(tok is not None, "missing embedded TVOC in unified .tmnt")
+    assert tok is not None
     enc = tok.encode("hi", add_eos=True)
     _require(enc == [2, 0], f"unexpected encoding {enc}")
     _require(tok.decode(enc) == "hi", "unexpected decode output")

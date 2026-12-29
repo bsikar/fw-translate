@@ -7,6 +7,7 @@
 const std = @import("std");
 const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
+const tokenizer = @import("tokenizer.zig");
 const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
@@ -130,6 +131,8 @@ pub const MarianHeader = struct {
     bos_id: u32 = 0,
     eos_id: u32 = 0,
     pad_id: u32 = 0,
+    vocab_off: u32 = 0,
+    vocab_bytes: u32 = 0,
     shortlist_off: u32 = 0,
     shortlist_bytes: u32 = 0,
     ln_eps: f32 = 1e-5,
@@ -275,9 +278,14 @@ pub const TmntView = struct {
             if (got_payload_crc != payload_crc) return Error.CrcMismatch;
         }
 
-        // Optional trailing sections must fit cleanly inside `[weights_end .. total_bytes]`.
+        // Optional trailing sections must fit cleanly inside `[weights_end .. total_bytes]` without overlapping.
         try validateSpan(vocab_off, vocab_bytes, weights_end, total_bytes);
         try validateSpan(sl_off, sl_bytes, weights_end, total_bytes);
+        if (vocab_bytes > 0 and sl_bytes > 0) {
+            const vocab_end = try checkedAdd(@as(usize, vocab_off), vocab_bytes);
+            const sl_end = try checkedAdd(@as(usize, sl_off), sl_bytes);
+            if (!(vocab_end <= sl_off or sl_end <= vocab_off)) return Error.ValidationFailed;
+        }
 
         const view: TmntView = .{
             .bytes = bytes,
@@ -290,6 +298,8 @@ pub const TmntView = struct {
                 .bos_id = bos_id,
                 .eos_id = eos_id,
                 .pad_id = pad_id,
+                .vocab_off = vocab_off,
+                .vocab_bytes = vocab_bytes,
                 .shortlist_off = sl_off,
                 .shortlist_bytes = sl_bytes,
                 .ln_eps = ln_eps,
@@ -346,6 +356,27 @@ pub const TmntView = struct {
     /// Alignment-safe little-endian `f32` read from a validated `.f32` tensor element index.
     pub fn f32At(self: TmntView, ref: TensorRef, idx: usize) f32 {
         return readF32(self.bytes, ref.data_off + idx * 4);
+    }
+
+    /// Borrow raw embedded `TVOC` vocabulary slice, or `null` when absent.
+    pub fn vocabBytes(self: TmntView) ?[]const u8 {
+        if (self.header.vocab_off == 0 and self.header.vocab_bytes == 0) return null;
+        const off: usize = @intCast(self.header.vocab_off);
+        const len: usize = @intCast(self.header.vocab_bytes);
+        return self.bytes[off .. off + len];
+    }
+
+    /// Return validated optional embedded `TVOC` tokenizer view, or `null` when absent.
+    pub fn vocabView(self: TmntView) Error!?tokenizer.TvocView {
+        const raw = self.vocabBytes() orelse return null;
+        const tvoc = try tokenizer.TvocView.open(raw);
+        if (tvoc.header.vocab_size != self.header.vocab_size) return Error.ValidationFailed;
+        return tvoc;
+    }
+
+    /// Return validated optional `TSLT` CSR shortlist view, or `null` when absent.
+    pub fn shortlistView(self: TmntView) Error!?ShortlistView {
+        return self.shortlist();
     }
 
     /// Return validated optional `TSLT` CSR shortlist view, or `null` when absent.
@@ -504,6 +535,19 @@ pub fn writeContainerWithShortlistFirstK(
     first_k: u16,
     out: []u8,
 ) Error!usize {
+    return writeContainerWithVocabAndShortlist(opts, inputs, null, shortlist_rows, first_k, out);
+}
+
+/// Serialize a deterministic single-file `TMNT` container embedding optional `TVOC` vocabulary
+/// (`0x38`/`0x3C`) and optional `TSLT` CSR shortlist (`0x40`/`0x44`) under `payload_crc32`.
+pub fn writeContainerWithVocabAndShortlist(
+    opts: WriteOpts,
+    inputs: []const TensorInput,
+    vocab_blob: ?[]const u8,
+    shortlist_rows: ?[]const []const u32,
+    first_k: u16,
+    out: []u8,
+) Error!usize {
     const exp_count = expectedTensorCountForFlags(opts.model_flags, opts.num_enc_layers, opts.num_dec_layers);
     if (inputs.len != exp_count) return Error.InvalidArg;
 
@@ -572,11 +616,26 @@ pub fn writeContainerWithShortlistFirstK(
         @memset(out[dir_end..weights_off], 0);
     }
 
+    var vocab_off: u32 = 0;
+    var vocab_bytes: u32 = 0;
+    var tail_cursor: usize = weights_end;
+    if (vocab_blob) |vb| {
+        const tvoc = try tokenizer.TvocView.open(vb);
+        if (tvoc.header.vocab_size != opts.vocab_size) return Error.ValidationFailed;
+        const vocab_end = std.math.add(usize, tail_cursor, vb.len) catch return Error.InvalidSize;
+        if (out.len < vocab_end) return Error.InvalidSize;
+        vocab_off = std.math.cast(u32, tail_cursor) orelse return Error.InvalidSize;
+        vocab_bytes = std.math.cast(u32, vb.len) orelse return Error.InvalidSize;
+        @memcpy(out[tail_cursor..vocab_end], vb);
+        tail_cursor = vocab_end;
+    }
+
     var sl_off: u32 = 0;
     var sl_bytes: u32 = 0;
-    var total_bytes: usize = weights_end;
     if (shortlist_rows) |rows| {
         if (rows.len != opts.vocab_size) return Error.InvalidArg;
+        const sl_start_unaligned = std.math.add(usize, tail_cursor, 3) catch return Error.InvalidSize;
+        const sl_start = sl_start_unaligned & ~@as(usize, 3);
         var entry_total: usize = 0;
         for (rows) |r| {
             entry_total = std.math.add(usize, entry_total, r.len) catch return Error.InvalidSize;
@@ -585,22 +644,23 @@ pub fn writeContainerWithShortlistFirstK(
         const sl_words = std.math.add(usize, rows.len + 1, entry_total) catch return Error.InvalidSize;
         const sl_body = std.math.mul(usize, sl_words, 4) catch return Error.InvalidSize;
         const sl_sz = std.math.add(usize, shortlist_header_bytes, sl_body) catch return Error.InvalidSize;
-        total_bytes = std.math.add(usize, weights_end, sl_sz) catch return Error.InvalidSize;
-        if (out.len < total_bytes) return Error.InvalidSize;
-        sl_off = std.math.cast(u32, weights_end) orelse return Error.InvalidSize;
+        const sl_end = std.math.add(usize, sl_start, sl_sz) catch return Error.InvalidSize;
+        if (out.len < sl_end) return Error.InvalidSize;
+        if (sl_start > tail_cursor) @memset(out[tail_cursor..sl_start], 0);
+        sl_off = std.math.cast(u32, sl_start) orelse return Error.InvalidSize;
         sl_bytes = std.math.cast(u32, sl_sz) orelse return Error.InvalidSize;
 
         if (first_k > opts.vocab_size) return Error.InvalidArg;
-        writeU32(out, weights_end + 0, shortlist_magic);
-        writeU16(out, weights_end + 4, shortlist_version);
-        writeU16(out, weights_end + 6, first_k);
-        writeU32(out, weights_end + 8, opts.vocab_size);
-        writeU32(out, weights_end + 12, entry_total_u32);
+        writeU32(out, sl_start + 0, shortlist_magic);
+        writeU16(out, sl_start + 4, shortlist_version);
+        writeU16(out, sl_start + 6, first_k);
+        writeU32(out, sl_start + 8, opts.vocab_size);
+        writeU32(out, sl_start + 12, entry_total_u32);
 
         var running: u32 = 0;
-        var ent_cursor: usize = weights_end + shortlist_header_bytes + (rows.len + 1) * 4;
+        var ent_cursor: usize = sl_start + shortlist_header_bytes + (rows.len + 1) * 4;
         for (rows, 0..) |r, idx| {
-            writeU32(out, weights_end + shortlist_header_bytes + idx * 4, running);
+            writeU32(out, sl_start + shortlist_header_bytes + idx * 4, running);
             for (r) |tok| {
                 if (tok >= opts.vocab_size) return Error.InvalidArg;
                 writeU32(out, ent_cursor, tok);
@@ -608,8 +668,10 @@ pub fn writeContainerWithShortlistFirstK(
             }
             running += @intCast(r.len);
         }
-        writeU32(out, weights_end + shortlist_header_bytes + rows.len * 4, running);
+        writeU32(out, sl_start + shortlist_header_bytes + rows.len * 4, running);
+        tail_cursor = sl_end;
     }
+    const total_bytes: usize = tail_cursor;
 
     const total_bytes_u32 = std.math.cast(u32, total_bytes) orelse return Error.InvalidSize;
     @memset(out[0..header_bytes], 0);
@@ -631,6 +693,8 @@ pub fn writeContainerWithShortlistFirstK(
     writeU32(out, 44, opts.eos_id);
     writeU32(out, 48, opts.pad_id);
     writeF32(out, 52, opts.ln_eps);
+    writeU32(out, 56, vocab_off);
+    writeU32(out, 60, vocab_bytes);
     writeU32(out, 64, sl_off);
     writeU32(out, 68, sl_bytes);
     writeU32(out, 72, @intCast(exp_count));

@@ -826,3 +826,104 @@ test "writeContainer returns InvalidSize instead of underflow when alignUp4 exce
         cont.writeContainer(opts, &inputs, tight_buf[0 .. weights_off + 1]),
     );
 }
+
+test "single-file TMNT embeds TVOC and TSLT via vocabView and shortlistView" {
+    const tok = fw_translate.tokenizer;
+    const alloc = std.testing.allocator;
+    const opts = cont.WriteOpts{
+        .nmt_model = 2,
+        .model_flags = cont.flag_tied_embed,
+        .num_heads = 1,
+        .num_enc_layers = 1,
+        .num_dec_layers = 1,
+        .d_model = 4,
+        .d_ff = 8,
+        .max_seq_len = 8,
+        .vocab_size = 4,
+        .unk_id = 0,
+        .bos_id = 1,
+        .eos_id = 2,
+        .pad_id = 3,
+    };
+
+    const pieces = [_]tok.PieceInput{
+        .{ .text = "<unk>", .score = 0.0, .kind = .unknown },
+        .{ .text = "<s>", .score = 0.0, .kind = .control },
+        .{ .text = "</s>", .score = 0.0, .kind = .control },
+        .{ .text = "\xe2\x96\x81hi", .score = -1.0, .kind = .normal },
+    };
+    var tvoc_buf: [512]u8 = undefined;
+    const tvoc_len = try tok.writeVocab(.{
+        .model_type = .unigram,
+        .unk_id = 0,
+        .bos_id = 1,
+        .eos_id = 2,
+        .pad_id = 3,
+    }, &pieces, &tvoc_buf);
+
+    const n_slots = comptime cont.expectedTensorCount(1, 1);
+    var inputs = try alloc.alloc(cont.TensorInput, n_slots);
+    defer {
+        for (inputs) |inp| {
+            if (inp.alias_slot == null and inp.i8_data.len > 0) alloc.free(inp.i8_data);
+            if (inp.f32_data.len > 0) alloc.free(inp.f32_data);
+        }
+        alloc.free(inputs);
+    }
+    @memset(inputs, .{});
+    inputs[0] = .{
+        .dtype = .i8,
+        .rows = 4,
+        .cols = 4,
+        .scale = 0.05,
+        .i8_data = try quantizeRowI8(alloc, 16, 11, 0),
+    };
+    inputs[2] = .{ .dtype = .i8, .rows = 4, .cols = 4, .scale = 0.05, .alias_slot = 0 };
+    var seed: u32 = 50;
+    try fillProjLn(alloc, inputs[8..18], 4, false, &seed);
+    try fillFfnLn(alloc, inputs[18..24], 4, 8, 8, 4, false, &seed);
+    try fillProjLn(alloc, inputs[24..34], 4, false, &seed);
+    try fillProjLn(alloc, inputs[34..44], 4, false, &seed);
+    try fillFfnLn(alloc, inputs[44..50], 4, 8, 8, 4, false, &seed);
+
+    const row_empty: []const u32 = &.{};
+    const row_hi: []const u32 = &.{3};
+    const sl_rows = [_][]const u32{ row_empty, row_empty, row_empty, row_hi };
+
+    const out = try alloc.alloc(u8, 16 * 1024);
+    defer alloc.free(out);
+    const total = try cont.writeContainerWithVocabAndShortlist(
+        opts,
+        inputs,
+        tvoc_buf[0..tvoc_len],
+        &sl_rows,
+        2,
+        out,
+    );
+
+    const view = try cont.TmntView.open(out[0..total], cont.open_verify_payload);
+    try expectEqual(@as(u32, @intCast(tvoc_len)), view.header.vocab_bytes);
+    try expect(view.header.vocab_off > 0);
+    try expect(view.header.shortlist_off >= view.header.vocab_off + view.header.vocab_bytes);
+
+    const vview = (try view.vocabView()).?;
+    try expectEqual(@as(u32, 4), vview.header.vocab_size);
+    var tok_work: [512]u8 = undefined;
+    var enc_ids: [8]u32 = undefined;
+    const enc_n = try vview.encode("hi", tok.enc_add_eos, &tok_work, &enc_ids);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, enc_ids[0..enc_n]);
+
+    const sl = (try view.shortlistView()).?;
+    try expectEqual(@as(u16, 2), sl.first_k);
+    const rng = try sl.rowRange(3);
+    try expectEqual(@as(u32, 0), rng.start);
+    try expectEqual(@as(u32, 1), rng.end);
+    try expectEqual(@as(u32, 3), sl.entryAt(0));
+
+    // Corrupting a byte inside embedded TVOC must fail payload CRC-32 check.
+    out[view.header.vocab_off + view.header.vocab_bytes - 1] ^= 0x01;
+    try std.testing.expectError(error.CrcMismatch, cont.TmntView.open(out[0..total], cont.open_verify_payload));
+    // Even without payload CRC verification, vocabView() detects TVOC's internal CRC mismatch.
+    const unchecked = try cont.TmntView.open(out[0..total], 0);
+    try std.testing.expectError(error.CrcMismatch, unchecked.vocabView());
+}

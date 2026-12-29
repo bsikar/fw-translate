@@ -2,9 +2,10 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Standalone freestanding Zig 0.17.0 offline translation runtime (`fw_translate`):
-//! TRN1 sidecar, TGL1 glossary, OCR preprocess, DB detector post-process,
-//! TCHR CTC decode, SentencePiece TVOC tokenizer, quantized Marian TMNT/TSLT
-//! inference, resumable chapter job engine, and bubble overlay renderer.
+//! TRN1 sidecar & in-progress checkpoint, plain UTF-8 TSV glossary, OCR preprocess,
+//! DB detector post-process, NPU1-embedded TCHR CTC decode, unified TMNT quantized
+//! Marian inference (embedded TVOC + TSLT), resumable chapter job engine, and
+//! bubble overlay renderer.
 
 const std = @import("std");
 

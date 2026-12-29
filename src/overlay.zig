@@ -827,6 +827,7 @@ pub fn renderPage(
     if (paint.vtable.fill_rect == null) return Error.NotSupported;
 
     const view = try sidecar.SidecarView.open(trn1_bytes);
+    if (view.isInProgress()) return Error.InvalidState;
     const page = try view.pageAt(page_index);
     const count: usize = @intCast(page.bubble_count);
     if (count == 0) return 0;

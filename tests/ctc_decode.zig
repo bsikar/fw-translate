@@ -265,3 +265,79 @@ test "CTC decode enforces validation errors and no-write on error" {
 test "ctc_decode expNegF32 returns 0.0 on NaN without trapping" {
     try std.testing.expectEqual(@as(f32, 0.0), ctc.expNegF32(std.math.nan(f32)));
 }
+
+fn buildMinimalNpub(out: []u8) usize {
+    // 1 BAKED weights region (4 bytes) + 1 COP1 command stream (12 bytes).
+    const table_end: usize = ctc.npub_header_bytes + ctc.npub_region_desc_bytes;
+    const weights_off: usize = table_end;
+    const weights_len: usize = 4;
+    const cmd_off: usize = weights_off + weights_len;
+    const cmd_len: usize = 12;
+    const total: usize = cmd_off + cmd_len;
+
+    // Region 0: role=0(weights), flags=BAKED, size=4, off=weights_off
+    @import("fw_translate").util.writeU32(out, ctc.npub_header_bytes + 0, 0);
+    @import("fw_translate").util.writeU32(out, ctc.npub_header_bytes + 4, ctc.npub_rflag_baked);
+    @import("fw_translate").util.writeU32(out, ctc.npub_header_bytes + 8, weights_len);
+    @import("fw_translate").util.writeU32(out, ctc.npub_header_bytes + 12, weights_off);
+    @memcpy(out[weights_off .. weights_off + 4], &[_]u8{ 1, 2, 3, 4 });
+    // Minimal COP1 command stream with OP_STOP.
+    @import("fw_translate").util.writeU32(out, cmd_off + 0, 0x3150_4F43);
+    @import("fw_translate").util.writeU32(out, cmd_off + 4, 0x0001_0002);
+    @import("fw_translate").util.writeU32(out, cmd_off + 8, 0x0000_0000);
+
+    var digest: u32 = 0x811C_9DC5;
+    for (out[ctc.npub_header_bytes..total]) |b| {
+        digest = (digest ^ @as(u32, b)) *% 0x0100_0193;
+    }
+    @import("fw_translate").util.writeU32(out, 0, ctc.npub_magic);
+    @import("fw_translate").util.writeU32(out, 4, ctc.npub_version);
+    @import("fw_translate").util.writeU32(out, 8, @intCast(total));
+    @import("fw_translate").util.writeU32(out, 12, 1);
+    @import("fw_translate").util.writeU32(out, 16, @intCast(cmd_off));
+    @import("fw_translate").util.writeU32(out, 20, @intCast(cmd_len));
+    @import("fw_translate").util.writeU32(out, 24, 256);
+    @import("fw_translate").util.writeU32(out, 28, digest);
+    return total;
+}
+
+test "TCHR embedded as BAKED role=other region inside NPU1 opens via CharsetView.openFromNpub" {
+    const glyphs = [_][]const u8{ "", "\xe3\x81\xaf", "\xe3\x81\x84" };
+    var tchr_wire: [128]u8 = undefined;
+    const tchr_len = try ctc.writeCharset(.{ .ocr_model = .japanese, .blank_index = 0 }, &glyphs, &tchr_wire);
+
+    var base_npub: [128]u8 = undefined;
+    const base_len = buildMinimalNpub(&base_npub);
+
+    // Base NPU1 without TCHR region returns NotFound.
+    try std.testing.expectError(error.NotFound, ctc.CharsetView.openFromNpub(base_npub[0..base_len]));
+
+    var merged_npub: [512]u8 = undefined;
+    const merged_len = try ctc.embedCharsetInNpub(base_npub[0..base_len], tchr_wire[0..tchr_len], &merged_npub);
+
+    const view = try ctc.CharsetView.openFromNpub(merged_npub[0..merged_len]);
+    try std.testing.expectEqual(@as(u32, 3), view.header.class_count);
+    try std.testing.expectEqual(@as(u8, 2), view.header.ocr_model);
+    try std.testing.expectEqualStrings("\xe3\x81\xaf", try view.glyphAt(1));
+    try std.testing.expectEqualStrings("\xe3\x81\x84", try view.glyphAt(2));
+
+    // End-to-end CTC decode works directly off the NPU1-embedded CharsetView.
+    const logits = [_]i8{ -10, 20, -10, -10, -10, 20 };
+    var out_utf8: [32]u8 = undefined;
+    const res = try ctc.decodeI8(view, &logits, 0.5, 0, .{
+        .time_steps = 2,
+        .score_mode = .logits,
+        .expected_ocr_model = .japanese,
+    }, &out_utf8);
+    try std.testing.expectEqualStrings("\xe3\x81\xaf\xe3\x81\x84", out_utf8[0..res.text_bytes]);
+
+    // Corrupting NPU1 payload trips FNV-1a CrcMismatch.
+    var bad = merged_npub;
+    bad[merged_len - 1] ^= 0x01;
+    try std.testing.expectError(error.CrcMismatch, ctc.CharsetView.openFromNpub(bad[0..merged_len]));
+
+    // Corrupting NPU1 magic fails validation.
+    var bad_magic = merged_npub;
+    bad_magic[0] = 'X';
+    try std.testing.expectError(error.ValidationFailed, ctc.CharsetView.openFromNpub(bad_magic[0..merged_len]));
+}

@@ -321,19 +321,23 @@ fn runBatchPass(
 pub fn evaluateSentences(
     allocator: std.mem.Allocator,
     tmnt: []const u8,
-    tvoc: []const u8,
+    tvoc_opt: ?[]const u8,
     sentences: []const []const u8,
     max_tgt_len: u16,
     top_k: usize,
     verify_payload: bool,
     run_batch: bool,
 ) !RunReport {
-    const v_view = tok.TvocView.open(tvoc) catch return error.VocabOpenFailed;
-    const v_hdr = v_view.header;
-
     const open_flags: u8 = if (verify_payload) marian_cont.open_verify_payload else 0;
     const m_view = marian.TmntView.open(tmnt, open_flags) catch return error.MarianOpenFailed;
     const m_hdr = m_view.header;
+
+    const tvoc = tvoc_opt orelse (m_view.vocabBytes() orelse return error.VocabOpenFailed);
+    const v_view = if (tvoc_opt != null)
+        tok.TvocView.open(tvoc) catch return error.VocabOpenFailed
+    else
+        (m_view.vocabView() catch return error.VocabOpenFailed) orelse return error.VocabOpenFailed;
+    const v_hdr = v_view.header;
 
     const cases = try allocator.alloc(SentenceTrace, sentences.len);
     errdefer allocator.free(cases);
