@@ -34,6 +34,43 @@ const fw_translate = b.dependency("fw_translate", .{}).module("fw_translate");
 exe.root_module.addImport("fw_translate", fw_translate);
 ```
 
+Translate UTF-8 text from a unified `.tmnt` container (embedded `TVOC` vocabulary
++ quantized int8 Marian NMT, zero heap allocation; size `work_buf` with
+`marian.minWorkBytes` / `tokenizer.minWorkBufBytes`):
+
+```zig
+const fw_translate = @import("fw_translate");
+
+pub fn translate(
+    tmnt_bytes: []const u8,
+    src_utf8: []const u8,
+    work_buf: []u8,
+    out_utf8: []u8,
+) fw_translate.TranslateError![]const u8 {
+    const model = try fw_translate.marian.TmntView.open(
+        tmnt_bytes,
+        fw_translate.marian_container.open_verify_payload,
+    );
+    const vocab = (try model.vocabView()) orelse return error.NotFound;
+
+    var src_ids: [128]u32 = undefined;
+    const src_len = try vocab.encode(src_utf8, fw_translate.tokenizer.enc_add_eos, work_buf, &src_ids);
+
+    var tgt_ids: [128]u32 = undefined;
+    const max_tgt: usize = @min(tgt_ids.len, model.header.max_seq);
+    const stats = try fw_translate.marian.greedyDecode(
+        model,
+        src_ids[0..src_len],
+        max_tgt,
+        work_buf,
+        &tgt_ids,
+    );
+
+    const out_len = try vocab.decode(tgt_ids[0..stats.generated_tokens], out_utf8);
+    return out_utf8[0..out_len];
+}
+```
+
 ## Build & Test
 
 ```bash
