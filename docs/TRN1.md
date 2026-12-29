@@ -62,9 +62,9 @@ chapter cleanly.
 
 ### Why integer basis points for OCR confidence
 
-Cortex-M85 and host/portable translation layers pass `TRN1` structures
-across C and Zig ABI boundaries (and compile for soft-float targets such
-as RISC-V). Storing `ocr_confidence_bps` as an unsigned 16-bit integer
+Cortex-M85 and host/portable translation layers share `TRN1` wire structures
+across embedded and soft-float targets (such as Cortex-M85 and RISC-V).
+Storing `ocr_confidence_bps` as an unsigned 16-bit integer
 in `[0, 10000]` (where `10000` represents `100.00%`) avoids ABI float
 variance while preserving two decimal places of precision.
 
@@ -202,7 +202,7 @@ duplicates.
    valid English text and line breaks while pages `[pages_translated_done..page_count)`
    must carry valid OCR source text with zeroed English/line-break fields.
    `overlay.renderPage()` rejects any `TRN1` with `flag_in_progress` set.
-2. Recompute exact `96 + page_count*12 + bubble_count*44 + line_break_count*2 + text_pool_bytes`
+2. Recompute exact `96 + page_count*12 + bubble_count*44 + line_break_count*2 + text_pool_bytes + resume_trailer_bytes`
    with overflow checks and verify equality with `total_bytes`.
 3. Verify IEEE CRC-32 with `[0x0C..0x10)` treated as `0`.
 4. Walk every `PageEntry` and `BubbleRecord` (bounded by `page_count` and
@@ -238,9 +238,9 @@ wrapped across `2` lines (`"Hi "` and `"there"`, end offsets `[3, 8]` at font si
 0x0010: <32-byte chapter_hash>     ; SHA-256 of source chapter
 0x0030: 01 00 00 00  02 00 00 00   ; detector_ver=1, ocr_ver=2
 0x0038: 03 00 00 00  04 00 00 00   ; nmt_ver=3, glossary_rev=4
-0x0040: 01 00 00 00  01 00 00 00   ; source_lang=1(ko), res, page_count=1, res
+0x0040: 01 00 00 00  01 00 00 00   ; source_lang=1(ko), res0=0, page_count=1, total_page_count=0
 0x0048: 01 00 00 00  02 00 00 00   ; bubble_count=1, line_break_count=2
-0x0050: 10 00 00 00  00..00        ; text_pool_bytes=16, reserved2=0 (12 bytes)
+0x0050: 10 00 00 00  00..00        ; text_pool_bytes=16, resume fields=0 (12 bytes, finalized)
 0x0060: 00 00 01 00  00 00 00 00   ; Page 0: page_idx=0, bubble_cnt=1, first_bubble=0
 0x0068: 20 03 b0 04                ;         w=800 (0x0320), h=1200 (0x04B0)
 0x006C: 14 00 28 00  c8 00 50 00   ; Bubble 0: x=20, y=40, w=200, h=80
@@ -259,7 +259,7 @@ wrapped across `2` lines (`"Hi "` and `"there"`, end offsets `[3, 8]` at font si
 
 | Condition | Result | Why |
 |-----------|--------|-----|
-| Wrong magic, unsupported `format_version`, non-zero `flags`/reserved | Rejected on `open` | Prevents silent misinterpretation of future or corrupt containers. |
+| Wrong magic, unsupported `format_version`, unknown `flags`, or invalid reserved/resume fields | Rejected on `open` | Prevents silent misinterpretation of future or corrupt containers. |
 | Truncated buffer or `total_bytes != bytes.len` or section size overflow | Rejected on `open` | Bounds every table walk before indexing memory. |
 | CRC-32 mismatch | Rejected on `open` | Detects storage truncation or bit flips before rendering overlays. |
 | Bubble outside page box, duplicate `reading_order`, invalid enum/UTF-8, bad line break | Rejected on `open` | Keeps overlay renderer free of unchecked coordinates and malformed UTF-8 slices. |

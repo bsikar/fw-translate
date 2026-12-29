@@ -3,12 +3,14 @@
 Host build tool that fetches pinned Apache-2.0 OCR ONNX checkpoints and SIL OFL
 fonts, converts fixed-shape NHWC Keras models completely offline (no `onnx2tf`
 network calls), quantizes to full-integer INT8 TFLite, compiles with pinned
-Arm Ethos-U Vela (`5.1.0`), distills `.npub` containers, emits compact `.tchr`
-CTC character tables for [`fw_translate`](../../),
+Arm Ethos-U Vela (`5.1.0`), distills `NPU1` (`.npub`) containers with embedded
+`TCHR` CTC character tables (`BAKED` `role=other` region, loaded on target via
+`CharsetView.openFromNpub` in [`fw_translate`](../../)),
 and generates deterministic Zig/binary golden test fixtures.
 
-Never ships on the MCU. Committed outputs stay compact (`.tchr`, manifest JSON,
-and golden fixtures); raw `.onnx`, `.tflite`, and `.npub` binaries are emitted
+Never ships on the MCU. Committed host-side outputs stay compact (intermediate
+`.tchr` golden fixtures, manifest JSON, and Zig goldens — not separate runtime
+files on the MCU); raw `.onnx`, `.tflite`, and `.npub` binaries are emitted
 into git-ignored `build/translate_models/`.
 
 ## Pinned Assets and Licenses
@@ -26,7 +28,7 @@ into git-ignored `build/translate_models/`.
 
 ## Commands
 
-Run offline verification of committed `.tchr` tables, manifests, unit tests, and
+Run offline verification of committed host-side `.tchr` golden fixtures, manifests, unit tests, and
 real-model `fw_translate` Zig golden parity:
 
 ```bash
@@ -35,7 +37,7 @@ python3 tools/translate_models/src/build_translate_models.py --check
 zig build test --build-file tools/translate_models/build.zig
 ```
 
-Regenerate all `.npub` containers, `.tchr` tables, manifests, and goldens in a
+Regenerate all `.npub` containers (with embedded `TCHR` charsets), host-side `.tchr` fixtures, manifests, and goldens in a
 CUDA PyTorch (`cu128`) + TensorFlow + `ethos-u-vela==5.1.0` environment:
 
 ```bash
@@ -53,9 +55,9 @@ python3 tools/translate_models/src/build_translate_models.py --build det ko zh j
   suppression (`detector_post.postProcessI8`), and CTC greedy decoding
   (`ctc_decode.decodeI8`) are handled explicitly in pure Zig by `fw_translate`.
 - **Vocabulary pruning:**
-  - `ko`: KS X 1001 Hangul syllables (`2,446` total classes incl. blank/ASCII/punct/space) -> `generated/ko_charset.tchr`.
-  - `zh`: GB2312 + Big5 Level-1 Hanzi (`5,100` total classes) -> `generated/zh_charset.tchr`.
-  - `ja`: JIS X 0208 Level-1 Kanji + Kana (`3,191` total classes) -> `generated/ja_charset.tchr`,
+  - `ko`: KS X 1001 Hangul syllables (`2,446` total classes incl. blank/ASCII/punct/space) -> embedded in `fw_translate_ko.npub` (host golden `generated/ko_charset.tchr`).
+  - `zh`: GB2312 + Big5 Level-1 Hanzi (`5,100` total classes) -> embedded in `fw_translate_zh.npub` (host golden `generated/zh_charset.tchr`).
+  - `ja`: JIS X 0208 Level-1 Kanji + Kana (`3,191` total classes) -> embedded in `fw_translate_ja.npub` (host golden `generated/ja_charset.tchr`),
     adapted on RTX 5070 CUDA (`cuda:0`, `batch=16`, `steps=700`) for both `ccw_90`
     vertical columns and horizontal text (`ja_vertical_adapt.py`).
 

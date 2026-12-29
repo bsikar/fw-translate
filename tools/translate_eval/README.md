@@ -19,7 +19,8 @@ academic-only manga dataset images or annotations are included.
 2. **OCR (`OCR CER`)**:
    Codepoint-level Levenshtein Character Error Rate (`edits / ref_codepoints`)
    over UTF-8 scalar values, executing `ctc_decode.decodeF32` vs
-   `ctc_decode.decodeI8` on `TCHR` charsets.
+   `ctc_decode.decodeI8` on `TCHR` charsets (embedded inside `.npub` OCR
+   containers at runtime; synthetic in-memory fixtures in `translate_eval`).
 3. **Translation (`NMT chrF`, `NMT BLEU4`)**:
    Character n-gram F-score (`chrF6`, `n = 1..6`, `beta = 2.0`, `0..100`) and
    corpus BLEU-4 (Papineni et al. 2002 with add-1 smoothing for higher-order
@@ -91,7 +92,7 @@ Target profile: Cortex-M85 (`CPUCLK0 = 1000 MHz`, `1024 KiB` MRAM, `1664 KiB` SR
 | Stage / Metric | Measured Cycles | Latency @ 1000 MHz | Notes |
 |---|---:|---:|---|
 | Full emulator run (boot + chapter + SD TPAK) | `364,554,786` | `364.55 ms` | `120,541,504` instructions; `234,020,178` SDRAM CPU stall cycles; `0` bus faults |
-| Chapter job + `TRJC` checkpoint/restore + `TRN1` parity (`DWT_CYCCNT`) | `50,804,894` | `50.80 ms` | 2-page / 3-bubble chapter suite with power-cut zero & bit-exact `TRN1` verify |
+| Chapter job + in-progress `TRN1` checkpoint/restore + `TRN1` parity (`DWT_CYCCNT`) | `50,804,894` | `50.80 ms` | 2-page / 3-bubble chapter suite with power-cut zero & bit-exact `TRN1` verify |
 | SD `TPAK.BIN` mount + read (`DWT_CYCCNT`) | `13,338,580` | `13.34 ms` | `261,088` B payload over emulated 4-bit SDHI |
 | 12-page / 24-bubble `TPAK` execution (`DWT_CYCCNT`) | `156,908,490` | `156.91 ms` | **`13.08 ms/page`**, **`6.54 ms/bubble`** (det post + CTC OCR + Unigram + Marian NMT) |
 | Companion Ethos-U55 Vela Conv2D | `52,965` | `0.053 ms` | `29,015` instructions; `vela.kicks=1`, `vela.jobs=1`, `bus_faults=0`, `PASS` |

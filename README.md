@@ -14,10 +14,10 @@ targeting embedded Cortex-M85 / Ethos-U55 and host builds.
   - Greedy CTC decoder loading `TCHR` charsets directly from `NPU1` (`.npub`) `BAKED` `role=other` regions (`CharsetView.openFromNpub`)
   - Unified `TMNT` quantized int8 Marian SSRU NMT engine (single and batched) embedding `TVOC` SentencePiece vocabulary (`vocabView`) and `TSLT` CSR shortlist (`shortlistView`)
   - Resumable chapter job scheduler (checkpointing directly to in-progress `TRN1`) and bubble overlay fitter/renderer
-- `tools/translate_models/` -- Offline Ethos-U Vela OCR/detector model pipeline embedding `TCHR` charsets into `.npub` recognizer containers, plus golden tests.
-- `tools/translate_eval/` -- Synthetic MIT multilingual evaluation corpus, internal `TPAK` test harness fixture, and host/emulator accuracy + cycle benchmark harness.
-- `tools/marian_conv/` -- Mozilla Bergamot (`MPL-2.0`) Marian NMT converter emitting unified single-file `.tmnt` containers (weights + embedded `TVOC` + embedded `TSLT`) and Zig parity runner.
-- `docs/TMNT.md`, `docs/TRN1.md` -- Binary wire format specifications.
+- [`tools/translate_models/`](tools/translate_models/README.md) -- Offline Ethos-U Vela OCR/detector model pipeline embedding `TCHR` charsets into `.npub` recognizer containers, plus golden tests.
+- [`tools/translate_eval/`](tools/translate_eval/README.md) -- Synthetic MIT multilingual evaluation corpus, internal `TPAK` test harness fixture, and host/emulator accuracy + cycle benchmark harness.
+- [`tools/marian_conv/`](tools/marian_conv/README.md) -- Mozilla Bergamot (`MPL-2.0`) Marian NMT converter emitting unified single-file `.tmnt` containers (weights + embedded `TVOC` + embedded `TSLT`) and Zig parity runner.
+- [`docs/TMNT.md`](docs/TMNT.md), [`docs/TRN1.md`](docs/TRN1.md) -- Binary wire format specifications.
 
 ## Usage
 
