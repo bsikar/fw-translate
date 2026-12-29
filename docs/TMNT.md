@@ -58,14 +58,11 @@ digraph tmnt_pipeline {
     lex -> conv;
   }
 
-  tvoc [label="TVOC\n56B hdr + pieces + sorted + UTF-8 pool", fillcolor="#f4f8ee", color="#5b7a3d"];
-  tmnt [label="TMNT (+ optional TSLT)\n84B hdr + descs + weights + TSLT", fillcolor="#f4f8ee", color="#5b7a3d"];
-  rt [label="libs/fw_translate\ntok_* + marian_* (zero alloc)", fillcolor="#f7efe8", color="#8c5a2b"];
+  tmnt [label="Unified TMNT (.tmnt)\n84B hdr + descs + weights + embedded TVOC + embedded TSLT", fillcolor="#f4f8ee", color="#5b7a3d"];
+  rt [label="fw_translate\nTmntView.vocabView / shortlistView / marian (zero alloc)", fillcolor="#f7efe8", color="#8c5a2b"];
 
-  conv -> tvoc;
   conv -> tmnt;
-  tvoc -> rt [label="encode / decode"];
-  tmnt -> rt [label="step_logits / batch_decode"];
+  tmnt -> rt [label="encode / greedyDecode / batchDecode"];
 }
 @enddot
 
@@ -87,7 +84,7 @@ in Python and `std.hash.Crc32` in Zig):
      is computed over `[0 .. 84 + tensor_count * 24)`.
   This lets fast startup paths call `marian.TmntView.open(bytes, 0)`
   in microseconds on XIP flash, or pass `marian_container.open_verify_payload` to audit the
-  full weight + shortlist image.
+  full weight + vocabulary + shortlist image.
 
 ---
 
@@ -236,16 +233,23 @@ Total `TSLT` length is strictly `16 + (vocab_size + 1 + total_entries) * 4` byte
 ## 7. Worked Example (Real `ko-en` Bergamot v2.1)
 
 Converting the pinned Mozilla Bergamot v2.1 `ko-en` (`base-memory`, `MPL-2.0`) model with
-`marian_conv convert --pair ko-en` produces three deterministic outputs:
+`marian_conv convert --pair ko-en` emits a single unified runtime `koen.tmnt` container
+embedding both the `TVOC` vocabulary (`0x38`/`0x3C`) and `TSLT` shortlist (`0x40`/`0x44`)
+(pass `--emit-standalone-sidecars` only if standalone `.tvoc`/`.tslt` debug copies are needed).
 
-- `koen.tmnt`: `52,683,772` bytes (`sha256: 7d786ad4f6104ddb8dcf47d46d5b5f52b91f747d4d2182c1413bb8ca950e980a`)
-- `koen.tvoc`: `1,619,689` bytes (`sha256: ce935c631412dcb92a51edfff6507a52ae962a5f5da2aaa35e17200db9debf07`)
-- `koen.tslt`: `8,361,480` bytes (`sha256: 6e5e0e83affb924b2ecedb03bbd59032026305c3707e37eab129d46a0dd5a85c`)
+Reference component payload sizes and wire headers (from the pinned v2.1 `ko-en` assets;
+the `TMNT` sample header below shows `vocab_off = vocab_bytes = 0` from a pre-embedding build,
+whereas unified `marian_conv convert` populates `0x38`/`0x3C` with the embedded `TVOC` span
+and shifts `shortlist_off` to `align_up4(vocab_off + vocab_bytes)`):
 
-Hexdump of the serialized headers:
+- Weights + `TSLT` (pre-embedding `TMNT`): `52,683,772` bytes (`sha256: 7d786ad4f6104ddb8dcf47d46d5b5f52b91f747d4d2182c1413bb8ca950e980a`)
+- `TVOC` component payload: `1,619,689` bytes (`sha256: ce935c631412dcb92a51edfff6507a52ae962a5f5da2aaa35e17200db9debf07`)
+- `TSLT` component payload: `8,361,480` bytes (`sha256: 6e5e0e83affb924b2ecedb03bbd59032026305c3707e37eab129d46a0dd5a85c`)
+
+Hexdump of the serialized section headers:
 
 ```text
-koen.tmnt (84-byte header):
+TMNT 84-byte header (pre-embedding ko-en example; unified output populates 0x38/0x3C):
   0000: 54 4d 4e 54 01 00 1e 00 fc e3 23 03 51 89 8f 60   ; magic="TMNT", ver=1, flags=0x001e, total=52683772, meta_crc=0x608f8951
   0010: 99 20 89 3d 01 08 06 04 80 01 00 06 00 01 00 00   ; payload_crc=0x3d892099, model=1(ko-en), heads=8, enc=6, dec=4, d=384, ff=1536, max_seq=256
   0020: 00 fa 00 00 01 00 00 00 00 00 00 00 00 00 00 00   ; vocab=64000, unk=1, bos=0, eos=0
@@ -253,13 +257,13 @@ koen.tmnt (84-byte header):
   0040: f4 4d a4 02 08 96 7f 00 bc 00 00 00 f4 11 00 00   ; sl_off=44322292, sl_bytes=8361480, tensors=188 (8+6*16+4*21), weights_off=4596
   0050: 00 3c a4 02                                       ; weights_bytes=44317696
 
-koen.tvoc (56-byte header):
+TVOC 56-byte section header (embedded at vocab_off in unified koen.tmnt):
   0000: 54 56 4f 43 01 00 00 1f e9 b6 18 00 d8 36 74 8e   ; magic="TVOC", ver=1, unigram=0, flags=0x1f, total=1619689, crc=0x8e7436d8
   0010: 00 fa 00 00 01 00 00 00 ff ff ff ff 00 00 00 00   ; vocab=64000, unk=1, bos=none, eos=0
   0020: ff ff ff ff 8c 23 9b c1 38 00 00 00 38 b8 0b 00   ; pad=none, min_score, piece_off=56, sorted_off=768056
   0030: 38 a0 0f 00 00 00 00 00                           ; pool_off=1024056, reserved=0
 
-koen.tslt (header + start of row_offsets):
+TSLT 16-byte section header (embedded at shortlist_off in unified koen.tmnt):
   0000: 54 53 4c 54 01 00 32 00 00 fa 00 00 7d eb 1e 00   ; magic="TSLT", ver=1, first_k=50, vocab=64000, total_entries=2026365
 ```
 
@@ -267,7 +271,7 @@ koen.tslt (header + start of row_offsets):
 
 ## 8. Versioning and Compatibility
 
-`version` stays `1` across all three containers (`TMNT`, `TVOC`, `TSLT`) while adding backward-compatible
+`version` stays `1` across `TMNT` and its embedded `TVOC`/`TSLT` sub-containers while adding backward-compatible
 capability flags (`flag_decoder_ssru`, `flag_zero_bos`, and `TSLT.first_k`, which defaults cleanly to
 `0` on legacy zero-initialized headers). Any change to header byte length, tensor descriptor size, or
 slot semantics requires incrementing `version` to `2`.

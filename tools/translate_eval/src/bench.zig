@@ -337,7 +337,7 @@ pub fn writeMarkdown(summary: BenchSummary, out: *std.Io.Writer) !void {
         const per_page_ms = if (tt.pages > 0) exec_ms / @as(f64, @floatFromInt(tt.pages)) else 0.0;
         const per_bubble_ms = if (tt.bubbles > 0) exec_ms / @as(f64, @floatFromInt(tt.bubbles)) else 0.0;
         try out.print(
-            "- On-target DWT (`CYCCNT`): chapter+TRJC `{d}` cyc (`{d:.2} ms`), TPAK load `{d}` cyc (`{d:.2} ms`), TPAK exec `{d}` cyc (`{d:.2} ms`; `{d:.2} ms/page`, `{d:.2} ms/bubble`)\n",
+            "- On-target DWT (`CYCCNT`): chapter+TRN1 `{d}` cyc (`{d:.2} ms`), TPAK load `{d}` cyc (`{d:.2} ms`), TPAK exec `{d}` cyc (`{d:.2} ms`; `{d:.2} ms/page`, `{d:.2} ms/bubble`)\n",
             .{ tt.chapter_cycles, ch_ms, tt.tpak_load_cycles, load_ms, tt.tpak_exec_cycles, exec_ms, per_page_ms, per_bubble_ms },
         );
         try out.print(
