@@ -252,13 +252,18 @@ pub fn enqueue(work_buf: []u8, chapter: *const ChapterSpec) Error!void {
 }
 
 /// Cancel a queued or active chapter, clearing active NV checkpoint via `hooks` if provided.
+/// In-memory active state is cleared even if the checkpoint-clear callback fails; the
+/// failure is recorded in `Status.last_error` and propagated so callers can retry or surface it.
 pub fn cancel(work_buf: []u8, title_id: u32, chapter_order: u32, hooks: ?*const Hooks) Error!void {
     const ws = try bindInitializedMut(work_buf);
     if (ws.has_active and ws.active.title_id == title_id and ws.active.chapter_order == chapter_order) {
         clearActiveChapter(ws);
         if (hooks) |h| {
             if (h.vtable.save_checkpoint) |save_fn| {
-                save_fn(h.ctx, &.{}) catch {};
+                save_fn(h.ctx, &.{}) catch |e| {
+                    ws.last_error = e;
+                    return e;
+                };
             }
         }
         return;

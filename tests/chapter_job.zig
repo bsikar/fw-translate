@@ -658,3 +658,52 @@ test "checkpoint restore rejects mid-UTF-8 line break and duplicate reading_orde
     std.mem.writeInt(u32, dup_ord[12..16], std.hash.Crc32.hash(dup_ord[0..wire_len]), .little);
     try std.testing.expectError(error.InvalidArg, ckpt.restoreCheckpoint(dup_ord[0..wire_len], dst));
 }
+
+fn mockFailClearCheckpoint(
+    user: *anyopaque,
+    ckpt_bytes: []const u8,
+) job.Error!void {
+    if (ckpt_bytes.len == 0) return job.Error.InvalidState;
+    return mockSaveCheckpoint(user, ckpt_bytes);
+}
+
+const mock_fail_clear_vtable: job.Hooks.VTable = .{
+    .ocr_page = mockOcrPage,
+    .translate_batch = mockTranslateBatch,
+    .save_checkpoint = mockFailClearCheckpoint,
+    .commit_chapter = mockCommitChapter,
+};
+
+test "chapter_job cancel propagates checkpoint clear failure and records last_error" {
+    const work_bytes = job.requiredWorkBytes();
+    const work = try std.testing.allocator.alloc(u8, work_bytes);
+    defer std.testing.allocator.free(work);
+
+    var surf = try gfx.Surface.init(std.testing.allocator, 320, 240, 0xFFFFFF);
+    defer surf.deinit(std.testing.allocator);
+    const paint = runSurfaceOverlayPaint(&surf);
+
+    var ctx = MockCtx{};
+    const hooks = job.Hooks{
+        .ctx = &ctx,
+        .vtable = &mock_fail_clear_vtable,
+        .paint = &paint,
+    };
+
+    const pol = job.Policy{};
+    try job.init(work, &pol);
+
+    const ch = testChapterSpec(88, 1, true, 2);
+    try job.enqueue(work, &ch);
+
+    const env = job.EnvState{ .battery_pct = 90 };
+    _ = try job.step(work, &env, &hooks);
+    try std.testing.expect(ctx.ckpt_len > 0);
+
+    try std.testing.expectError(job.Error.InvalidState, job.cancel(work, 88, 1, &hooks));
+    try std.testing.expect(!ctx.ckpt_cleared);
+    const st = try job.getStatus(work);
+    try std.testing.expectEqual(false, st.has_active);
+    try std.testing.expectEqual(job.State.idle, st.state);
+    try std.testing.expectEqual(@as(?job.Error, job.Error.InvalidState), st.last_error);
+}
