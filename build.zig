@@ -70,6 +70,8 @@ pub fn build(b: *std.Build) void {
 
     const test_roots = [_][]const u8{
         "tests/fw_translate_smoke.zig",
+        "tests/sidecar.zig",
+        "tests/glossary.zig",
         "tests/lang.zig",
         "tests/overlay.zig",
         "tests/ctc_decode.zig",

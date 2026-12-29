@@ -308,7 +308,7 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMe
 
     var check_pi: u16 = 0;
     while (check_pi < view.header.page_count) : (check_pi += 1) {
-        const p = view.pageAt(check_pi) catch unreachable;
+        const p = try view.pageAt(check_pi);
         if (p.bubble_count > max_page_bubbles) return Error.InvalidSize;
     }
 
@@ -330,15 +330,15 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMe
 
     var pi: u16 = 0;
     while (pi < view.header.page_count) : (pi += 1) {
-        dst.pages[pi] = view.pageAt(pi) catch unreachable;
+        dst.pages[pi] = try view.pageAt(pi);
     }
     var bi: u32 = 0;
     while (bi < view.header.bubble_count) : (bi += 1) {
-        dst.bubbles[bi] = view.bubbleAt(bi) catch unreachable;
+        dst.bubbles[bi] = try view.bubbleAt(bi);
     }
     var li: u32 = 0;
     while (li < view.header.line_break_count) : (li += 1) {
-        dst.line_breaks[li] = view.lineBreakAt(li) catch unreachable;
+        dst.line_breaks[li] = try view.lineBreakAt(li);
     }
     const pool = view.textPool();
     if (pool.len > 0) @memcpy(dst.text_pool[0..pool.len], pool);
