@@ -25,8 +25,8 @@ pub const BubbleAccum = struct {
     parent: u16,
     x: u16,
     y: u16,
-    x1: u16,
-    y1: u16,
+    x1: u32,
+    y1: u32,
     conf_sum: u32,
     line_count: u16,
     vert_votes: u16,
@@ -136,8 +136,8 @@ pub fn groupIntoBubbles(
                 .parent = @intCast(bubble_count),
                 .x = b.x,
                 .y = b.y,
-                .x1 = b.x + b.w,
-                .y1 = b.y + b.h,
+                .x1 = @as(u32, b.x) + b.w,
+                .y1 = @as(u32, b.y) + b.h,
                 .conf_sum = 0,
                 .line_count = 0,
                 .vert_votes = 0,
@@ -158,20 +158,24 @@ pub fn groupIntoBubbles(
         boxes[li].group_root = bub_idx;
 
         const acc = &bubbles_out[bub_idx];
+        const bx1: u32 = @as(u32, b.x) + b.w;
+        const by1: u32 = @as(u32, b.y) + b.h;
         if (b.x < acc.x) acc.x = b.x;
         if (b.y < acc.y) acc.y = b.y;
-        if (b.x + b.w > acc.x1) acc.x1 = b.x + b.w;
-        if (b.y + b.h > acc.y1) acc.y1 = b.y + b.h;
+        if (bx1 > acc.x1) acc.x1 = bx1;
+        if (by1 > acc.y1) acc.y1 = by1;
         acc.conf_sum += b.conf_bps;
         acc.line_count += 1;
         if (b.orient == .horizontal) acc.horiz_votes += 1 else acc.vert_votes += 1;
 
         if (b.contour_idx) |cidx| {
             const c = contours[cidx];
+            const cx1: u32 = @as(u32, c.x) + c.w;
+            const cy1: u32 = @as(u32, c.y) + c.h;
             if (c.x < acc.x) acc.x = c.x;
             if (c.y < acc.y) acc.y = c.y;
-            if (c.x + c.w > acc.x1) acc.x1 = c.x + c.w;
-            if (c.y + c.h > acc.y1) acc.y1 = c.y + c.h;
+            if (cx1 > acc.x1) acc.x1 = cx1;
+            if (cy1 > acc.y1) acc.y1 = cy1;
         }
     }
 
@@ -268,22 +272,7 @@ pub fn sortAndMaterialize(
         }
 
         const bub_lines = out_lines[group_start..line_cursor];
-        const LineSortCtx = struct {
-            orient: sidecar.TextOrientation,
-            fn lessFn(lctx: @This(), a: DetLine, b: DetLine) bool {
-                if (lctx.orient != .horizontal) {
-                    const x_ov = axisOverlap(a.x, a.w, b.x, b.w);
-                    const min_w = @min(@as(u32, a.w), b.w);
-                    if (x_ov * 3 < min_w) return (@as(u32, a.x) + @as(u32, a.w)) > (@as(u32, b.x) + @as(u32, b.w));
-                    return a.y < b.y;
-                }
-                const y_ov = axisOverlap(a.y, a.h, b.y, b.h);
-                const min_h = @min(@as(u32, a.h), b.h);
-                if (y_ov * 3 < min_h) return a.y < b.y;
-                return a.x < b.x;
-            }
-        };
-        std.sort.insertion(DetLine, bub_lines, LineSortCtx{ .orient = b_orient }, LineSortCtx.lessFn);
+        sortBubbleLines(DetLine, bub_lines, b_orient);
         for (bub_lines, 0..) |*ln, k| {
             ln.order_in_bubble = @intCast(k);
         }
@@ -292,8 +281,8 @@ pub fn sortAndMaterialize(
         out_bubbles[r_order] = .{
             .x = acc.x,
             .y = acc.y,
-            .w = acc.x1 - acc.x,
-            .h = acc.y1 - acc.y,
+            .w = @intCast(@min(acc.x1 - acc.x, std.math.maxInt(u16))),
+            .h = @intCast(@min(acc.y1 - acc.y, std.math.maxInt(u16))),
             .reading_order = @intCast(r_order),
             .confidence_bps = mean_conf,
             .first_line = @intCast(group_start),
@@ -302,6 +291,77 @@ pub fn sortAndMaterialize(
             .text_orientation = b_orient,
             .flags = @intFromBool(acc.from_bubble_map),
         };
+    }
+}
+
+fn sortBubbleLines(comptime DetLine: type, lines: []DetLine, orient: sidecar.TextOrientation) void {
+    if (lines.len <= 1) return;
+    if (orient != .horizontal) {
+        const VertCmp = struct {
+            fn byRightDesc(_: void, a: DetLine, b: DetLine) bool {
+                const ar: u32 = @as(u32, a.x) + a.w;
+                const br: u32 = @as(u32, b.x) + b.w;
+                if (ar != br) return ar > br;
+                if (a.y != b.y) return a.y < b.y;
+                return a.x > b.x;
+            }
+            fn byYAsc(_: void, a: DetLine, b: DetLine) bool {
+                if (a.y != b.y) return a.y < b.y;
+                return (@as(u32, a.x) + a.w) > (@as(u32, b.x) + b.w);
+            }
+        };
+        std.sort.insertion(DetLine, lines, {}, VertCmp.byRightDesc);
+        var start: usize = 0;
+        while (start < lines.len) {
+            const anchor = lines[start];
+            const anchor_w: u32 = @max(anchor.w, 1);
+            var tier_left: u32 = anchor.x;
+            var end: usize = start + 1;
+            while (end < lines.len) : (end += 1) {
+                const cand = lines[end];
+                const cand_w: u32 = @max(cand.w, 1);
+                const min_w = @min(anchor_w, cand_w);
+                const cand_right: u32 = @as(u32, cand.x) + cand.w;
+                const anchor_right: u32 = @as(u32, anchor.x) + anchor.w;
+                const overlap: i64 = @as(i64, @min(anchor_right, cand_right)) - @as(i64, @max(tier_left, @as(u32, cand.x)));
+                if (overlap * 3 < @as(i64, min_w)) break;
+                if (cand.x < tier_left) tier_left = cand.x;
+            }
+            std.sort.insertion(DetLine, lines[start..end], {}, VertCmp.byYAsc);
+            start = end;
+        }
+        return;
+    }
+
+    const HorizCmp = struct {
+        fn byYAsc(_: void, a: DetLine, b: DetLine) bool {
+            if (a.y != b.y) return a.y < b.y;
+            if (a.x != b.x) return a.x < b.x;
+            return a.h < b.h;
+        }
+        fn byXAsc(_: void, a: DetLine, b: DetLine) bool {
+            if (a.x != b.x) return a.x < b.x;
+            return a.y < b.y;
+        }
+    };
+    std.sort.insertion(DetLine, lines, {}, HorizCmp.byYAsc);
+    var start: usize = 0;
+    while (start < lines.len) {
+        const anchor = lines[start];
+        const anchor_h: u32 = @max(anchor.h, 1);
+        var tier_bot: u32 = @as(u32, anchor.y) + anchor.h;
+        var end: usize = start + 1;
+        while (end < lines.len) : (end += 1) {
+            const cand = lines[end];
+            const cand_h: u32 = @max(cand.h, 1);
+            const min_h = @min(anchor_h, cand_h);
+            const cand_bot: u32 = @as(u32, cand.y) + cand.h;
+            const overlap: i64 = @as(i64, @min(tier_bot, cand_bot)) - @as(i64, cand.y);
+            if (overlap * 3 < @as(i64, min_h)) break;
+            if (cand_bot > tier_bot) tier_bot = cand_bot;
+        }
+        std.sort.insertion(DetLine, lines[start..end], {}, HorizCmp.byXAsc);
+        start = end;
     }
 }
 

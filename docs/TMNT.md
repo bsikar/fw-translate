@@ -165,7 +165,7 @@ All 2D weight matrices are stored **already transposed in `[out, in]` row-major 
   - When `flag_decoder_ssru == 0`: self-attn (`10`) + cross-attn (`10`) + FFN (`6`) = `26` slots/layer.
   - When `flag_decoder_ssru != 0`: SSRU cell `(rnn_W [d,d], rnn_Wf [d,d], opt rnn_bf [d], rnn_ffn_ln_scale [d], rnn_ffn_ln_bias [d])` (`5`) + cross-attn (`10`) + FFN (`6`) = `21` slots/layer.
     The SSRU recurrence computes `f = sigmoid(Wf * x + bf)`, `c_t = f * c_{t-1} + (1 - f) * (W * x)`,
-    `y = x + (W * x - c_t)` matching `marian::rnn::SimplerNN` (`ssru`).
+    `y = x + relu(c_t)` matching `marian::rnn::SimplerNN` (`ssru`).
 
 ---
 

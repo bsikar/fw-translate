@@ -241,8 +241,13 @@ fn runEmulatorTarget(
     out_bench: *bench.BenchSummary,
     err: *std.Io.Writer,
 ) !?std.json.Parsed(corpus.EmuTrace) {
-    const scratch_rel = ".zig-cache/tmp/translate_eval_sd";
-    const tpak_rel = ".zig-cache/tmp/translate_eval_sd/TPAK.BIN";
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const scratch_rel = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/translate_eval_sd_{s}", .{rand_hex});
+    defer allocator.free(scratch_rel);
+    const tpak_rel = try std.fmt.allocPrint(allocator, "{s}/TPAK.BIN", .{scratch_rel});
+    defer allocator.free(tpak_rel);
     dir.createDirPath(io, scratch_rel) catch |e| {
         try err.print("{s}: cannot create temp SD dir '{s}': {s}\n", .{ tool, scratch_rel, @errorName(e) });
         return null;

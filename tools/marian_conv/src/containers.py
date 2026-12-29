@@ -300,15 +300,34 @@ def _build_tmnt_slots(
     lm_b_slot = _slot_f32_opt(ts, "decoder_ff_logit_out_b", vocab_size)
 
     none_slot = SlotTensor(dtype=TMNT_DTYPE_NONE, rows=0, cols=0, scale=1.0, zero_point=0)
+
+    def _opt_ln_pair(scale_names: tuple[str, ...], bias_names: tuple[str, ...]) -> tuple[SlotTensor, SlotTensor]:
+        s_key = next((k for k in scale_names if k in ts), None)
+        b_key = next((k for k in bias_names if k in ts), None)
+        if s_key is None and b_key is None:
+            return none_slot, none_slot
+        if s_key is None or b_key is None:
+            msg = f"incomplete final LayerNorm pair: scale={s_key}, bias={b_key}"
+            raise ValueError(msg)
+        return _slot_f32_req(ts[s_key], d_model), _slot_f32_req(ts[b_key], d_model)
+
+    enc_fln_s, enc_fln_b = _opt_ln_pair(
+        ("encoder_ln_scale", "encoder_final_ln_scale"),
+        ("encoder_ln_bias", "encoder_final_ln_bias"),
+    )
+    dec_fln_s, dec_fln_b = _opt_ln_pair(
+        ("decoder_ln_scale", "decoder_final_ln_scale"),
+        ("decoder_ln_bias", "decoder_final_ln_bias"),
+    )
     slots: list[SlotTensor] = [
         wemb_slot,
         pos_slot,
         lm_w_slot,
         lm_b_slot,
-        none_slot,
-        none_slot,
-        none_slot,
-        none_slot,
+        enc_fln_s,
+        enc_fln_b,
+        dec_fln_s,
+        dec_fln_b,
     ]
     for el in range(1, num_enc + 1):
         _append_attn_slots(slots, ts, f"encoder_l{el}_self", d_model)

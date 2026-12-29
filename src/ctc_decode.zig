@@ -328,15 +328,44 @@ pub fn embedCharsetInNpub(npub_bytes: []const u8, tchr_bytes: []const u8, out: [
 
     const old_table_end = npub_header_bytes + old_regions * npub_region_desc_bytes;
     if (old_table_end > old_total) return Error.InvalidSize;
+    if ((cmd_len & 3) != 0) return Error.ValidationFailed;
     const old_cmd_end = try checkedAdd(old_cmd_off, cmd_len);
     if (old_cmd_off < old_table_end or cmd_len == 0 or old_cmd_end > old_total) {
         return Error.ValidationFailed;
+    }
+
+    // Validate all existing region descriptors before writing any byte to `out`,
+    // and reject containers that already carry an embedded `TCHR` region.
+    var vi: usize = 0;
+    while (vi < old_regions) : (vi += 1) {
+        const desc_off = npub_header_bytes + vi * npub_region_desc_bytes;
+        const role = readU32(npub_bytes, desc_off + 0);
+        const flags = readU32(npub_bytes, desc_off + 4);
+        const size_bytes: usize = @intCast(readU32(npub_bytes, desc_off + 8));
+        const data_off: usize = @intCast(readU32(npub_bytes, desc_off + 12));
+
+        if ((flags & ~(npub_rflag_baked | npub_rflag_alias)) != 0) return Error.ValidationFailed;
+        if ((flags & npub_rflag_baked) != 0 and (flags & npub_rflag_alias) != 0) {
+            return Error.ValidationFailed;
+        }
+        if ((flags & npub_rflag_baked) != 0) {
+            const end = try checkedAdd(data_off, size_bytes);
+            if (data_off < old_table_end or end > old_total) return Error.InvalidSize;
+            if (role == npub_role_other and size_bytes >= header_bytes and
+                readU32(npub_bytes, data_off) == magic)
+            {
+                return Error.ValidationFailed;
+            }
+        } else if ((flags & npub_rflag_alias) != 0) {
+            if (data_off >= vi) return Error.ValidationFailed;
+        }
     }
 
     const shift = npub_region_desc_bytes;
     const payload_len = old_total - old_table_end;
     const new_table_end = old_table_end + shift;
     const shifted_end = try checkedAdd(new_table_end, payload_len);
+    if (shifted_end > std.math.maxInt(u32) - 3) return Error.InvalidSize;
     const aligned_tchr_off = util.alignUp4(shifted_end);
     const new_total = try checkedAdd(aligned_tchr_off, tchr_bytes.len);
     if (new_total > std.math.maxInt(u32) or out.len < new_total) return Error.InvalidSize;

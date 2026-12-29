@@ -183,6 +183,9 @@ def decode_tchr(data: bytes) -> TchrTable:
     if magic != TCHR_MAGIC or version != TCHR_VERSION or flags != 0:
         msg = f"invalid TCHR header magic=0x{magic:08X} version={version} flags={flags}"
         raise ValueError(msg)
+    if ocr_model not in _VALID_OCR_MODELS or _pad != b"\x00\x00\x00":
+        msg = f"invalid TCHR ocr_model={ocr_model} or non-zero reserved padding"
+        raise ValueError(msg)
     if total_bytes != len(data):
         msg = f"TCHR length mismatch: header={total_bytes}, actual={len(data)}"
         raise ValueError(msg)
@@ -191,6 +194,16 @@ def decode_tchr(data: bytes) -> TchrTable:
     masked[12:16] = b"\x00\x00\x00\x00"
     if (zlib.crc32(masked) & 0xFFFFFFFF) != crc_recorded:
         msg = "TCHR CRC-32 mismatch"
+        raise ValueError(msg)
+
+    if class_count < _MIN_CLASSES or class_count > TCHR_MAX_CLASSES:
+        msg = f"invalid TCHR class_count={class_count}"
+        raise ValueError(msg)
+    if blank_index >= class_count:
+        msg = f"invalid TCHR blank_index={blank_index}"
+        raise ValueError(msg)
+    if unk_index != TCHR_INDEX_NONE and (unk_index >= class_count or unk_index == blank_index):
+        msg = f"invalid TCHR unk_index={unk_index}"
         raise ValueError(msg)
 
     pool_off = TCHR_HEADER_BYTES + (class_count + 1) * 4
@@ -206,6 +219,13 @@ def decode_tchr(data: bytes) -> TchrTable:
         start, end = offsets[idx], offsets[idx + 1]
         if end < start or end > pool_bytes:
             msg = f"TCHR non-monotonic offset at class {idx}"
+            raise ValueError(msg)
+        glyph_len = end - start
+        if glyph_len > TCHR_MAX_GLYPH_BYTES:
+            msg = f"TCHR glyph[{idx}] len={glyph_len} exceeds {TCHR_MAX_GLYPH_BYTES}"
+            raise ValueError(msg)
+        if idx != blank_index and idx != unk_index and glyph_len == 0:
+            msg = f"TCHR empty non-blank glyph at class {idx}"
             raise ValueError(msg)
         tokens.append(data[pool_off + start : pool_off + end].decode("utf-8"))
     return TchrTable(
@@ -364,25 +384,58 @@ def embed_tchr_in_npub(npub_bytes: bytes, tchr_bytes: bytes) -> bytes:
         raise ValueError(msg)
 
     old_table_end = NPUB_HEADER_BYTES + old_regions * NPUB_REGION_DESC_BYTES
-    if old_table_end > old_total or old_cmd_off < old_table_end or old_cmd_off + cmd_len > old_total:
+    if (
+        old_table_end > old_total
+        or (cmd_len & 3) != 0
+        or cmd_len == 0
+        or old_cmd_off < old_table_end
+        or old_cmd_off + cmd_len > old_total
+    ):
         msg = "invalid NPU1 table/cmd bounds"
         raise ValueError(msg)
 
+    descs = bytearray()
     shift = NPUB_REGION_DESC_BYTES
+    for i in range(old_regions):
+        role, flags, size_bytes, data_off = struct.unpack_from(
+            "<4I", npub_bytes, NPUB_HEADER_BYTES + i * NPUB_REGION_DESC_BYTES
+        )
+        if (flags & ~(NPUB_RFLAG_BAKED | NPUB_RFLAG_ALIAS)) != 0 or (
+            (flags & NPUB_RFLAG_BAKED) != 0 and (flags & NPUB_RFLAG_ALIAS) != 0
+        ):
+            msg = f"invalid NPU1 region flags 0x{flags:x} at index {i}"
+            raise ValueError(msg)
+        if (flags & NPUB_RFLAG_BAKED) != 0:
+            if data_off < old_table_end or data_off + size_bytes > old_total:
+                msg = f"NPU1 baked region {i} out of bounds"
+                raise ValueError(msg)
+            if (
+                role == NPUB_ROLE_OTHER
+                and size_bytes >= TCHR_HEADER_BYTES
+                and struct.unpack_from("<I", npub_bytes, data_off)[0] == TCHR_MAGIC
+            ):
+                msg = "NPU1 container already carries an embedded TCHR region"
+                raise ValueError(msg)
+            new_off = data_off + shift
+        elif (flags & NPUB_RFLAG_ALIAS) != 0:
+            if data_off >= i:
+                msg = f"NPU1 alias region {i} references non-preceding region {data_off}"
+                raise ValueError(msg)
+            new_off = data_off
+        else:
+            new_off = data_off
+        descs.extend(struct.pack("<4I", role, flags, size_bytes, new_off))
+
     payload = npub_bytes[old_table_end:old_total]
     new_table_end = old_table_end + shift
     shifted_end = new_table_end + len(payload)
     aligned_tchr_off = (shifted_end + 3) & ~3
     pad_len = aligned_tchr_off - shifted_end
     new_total = aligned_tchr_off + len(tchr_bytes)
+    if new_total > 0xFFFF_FFFF:
+        msg = "NPU1 container exceeds u32 size limit"
+        raise ValueError(msg)
 
-    descs = bytearray()
-    for i in range(old_regions):
-        role, flags, size_bytes, data_off = struct.unpack_from(
-            "<4I", npub_bytes, NPUB_HEADER_BYTES + i * NPUB_REGION_DESC_BYTES
-        )
-        new_off = (data_off + shift) if (flags & NPUB_RFLAG_BAKED) != 0 else data_off
-        descs.extend(struct.pack("<4I", role, flags, size_bytes, new_off))
     descs.extend(struct.pack("<4I", NPUB_ROLE_OTHER, NPUB_RFLAG_BAKED, len(tchr_bytes), aligned_tchr_off))
 
     body = bytes(descs) + payload + bytes(pad_len) + tchr_bytes
@@ -415,10 +468,18 @@ def extract_tchr_from_npub(npub_bytes: bytes) -> TchrTable:
     if total_bytes < NPUB_HEADER_BYTES or total_bytes > len(npub_bytes):
         msg = "invalid NPU1 total_bytes"
         raise ValueError(msg)
+    if region_count > NPUB_MAX_REGIONS:
+        msg = f"invalid NPU1 region_count={region_count}"
+        raise ValueError(msg)
+    table_end = NPUB_HEADER_BYTES + region_count * NPUB_REGION_DESC_BYTES
+    if table_end > total_bytes:
+        msg = "truncated NPU1 region descriptor table"
+        raise ValueError(msg)
     if _npub_fnv1a32(npub_bytes[NPUB_HEADER_BYTES:total_bytes]) != expected_fnv:
         msg = "NPU1 FNV-1a checksum mismatch"
         raise ValueError(msg)
 
+    found: bytes | None = None
     for i in range(region_count):
         role, flags, size_bytes, data_off = struct.unpack_from(
             "<4I", npub_bytes, NPUB_HEADER_BYTES + i * NPUB_REGION_DESC_BYTES
@@ -427,9 +488,15 @@ def extract_tchr_from_npub(npub_bytes: bytes) -> TchrTable:
             role == NPUB_ROLE_OTHER
             and (flags & NPUB_RFLAG_BAKED) != 0
             and size_bytes >= TCHR_HEADER_BYTES
+            and data_off >= table_end
             and data_off + size_bytes <= total_bytes
             and struct.unpack_from("<I", npub_bytes, data_off)[0] == TCHR_MAGIC
         ):
-            return decode_tchr(npub_bytes[data_off : data_off + size_bytes])
+            if found is not None:
+                msg = "multiple embedded TCHR regions found in NPU1 container"
+                raise ValueError(msg)
+            found = npub_bytes[data_off : data_off + size_bytes]
+    if found is not None:
+        return decode_tchr(found)
     msg = "no embedded TCHR region found in NPU1 container"
     raise ValueError(msg)

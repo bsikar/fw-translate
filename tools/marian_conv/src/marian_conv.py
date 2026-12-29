@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -77,8 +78,15 @@ def fetch_pair_inputs(pair: str, cache_dir: Path, cdn_base: str = DEFAULT_CDN_BA
         req = urllib.request.Request(url, method="GET")  # noqa: S310 -- pinned https CDN URL
         with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
             data = resp.read()
-        target.write_bytes(data)
-        _verify_pin(target, pin)
+        with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f".{pin.filename}.", suffix=".tmp", delete=False) as tf:
+            tf.write(data)
+            tmp_path = Path(tf.name)
+        try:
+            _verify_pin(tmp_path, pin)
+            os.replace(tmp_path, target)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return out_dir
 
 

@@ -78,6 +78,7 @@ pub const TvocView = struct {
         }
 
         const norm_len = try runNormalizer(text, self.header.flags, null);
+        if (norm_len >= no_prev) return error.InvalidSize;
         const max_out_ids = try vocab.addChecked(norm_len, 2);
 
         var cursor: usize = 0;
@@ -115,9 +116,9 @@ pub const TvocView = struct {
         for (ids) |id| {
             if (id >= self.header.vocab_size) return error.OutOfRange;
         }
-        const total = self.renderDecoded(ids, null);
+        const total = try self.renderDecoded(ids, null);
         if (out_utf8.len < total) return error.InvalidSize;
-        return self.renderDecoded(ids, out_utf8[0..total]);
+        return try self.renderDecoded(ids, out_utf8[0..total]);
     }
 
     fn encodeNormalized(
@@ -185,7 +186,7 @@ pub const TvocView = struct {
         }
         nodes[0].prev_packed = 0;
 
-        const unk_score = self.header.min_normal_score - unk_penalty;
+        const unk_score: f64 = @as(f64, self.header.min_normal_score) - @as(f64, unk_penalty);
         var pos: usize = 0;
         while (pos < seg.len) {
             const first_len = std.unicode.utf8ByteSequenceLength(seg[pos]) catch return error.InvalidArg;
@@ -219,7 +220,7 @@ pub const TvocView = struct {
                 const exact_end = self.container.skipExactLength(lo, hi, depth);
                 if (self.container.pickKindScore(lo, exact_end, .normal)) |hit| {
                     if (depth == first_len) has_single_node = true;
-                    const cand = nodes[pos].score + hit.score;
+                    const cand = nodes[pos].score + @as(f64, hit.score);
                     if ((nodes[scan_end].prev_packed & no_prev) == no_prev or cand > nodes[scan_end].score) {
                         nodes[scan_end].score = cand;
                         nodes[scan_end].tok_id = hit.id;
@@ -384,10 +385,10 @@ pub const TvocView = struct {
         }
     }
 
-    fn renderDecoded(self: TvocView, ids: []const u32, out_opt: ?[]u8) usize {
-        const strip_dummy = (self.header.flags & flag_add_dummy_prefix) != 0 and
-            (self.header.flags & flag_escape_ws) != 0;
+    fn renderDecoded(self: TvocView, ids: []const u32, out_opt: ?[]u8) Error!usize {
+        const strip_dummy = (self.header.flags & flag_add_dummy_prefix) != 0;
         const escape_ws = (self.header.flags & flag_escape_ws) != 0;
+        const dummy_prefix: []const u8 = if (escape_ws) metaspace else " ";
 
         var out_len: usize = 0;
         var saw_content = false;
@@ -397,17 +398,17 @@ pub const TvocView = struct {
             switch (meta.kind) {
                 .control, .unused => i += 1,
                 .unknown => {
-                    appendSlice(out_opt, &out_len, unk_surface);
+                    try appendSliceChecked(out_opt, &out_len, unk_surface);
                     saw_content = true;
                     i += 1;
                 },
                 .normal, .user_defined => {
                     var slice = meta.text;
-                    if (!saw_content and strip_dummy and std.mem.startsWith(u8, slice, metaspace)) {
-                        slice = slice[metaspace.len..];
+                    if (!saw_content and strip_dummy and std.mem.startsWith(u8, slice, dummy_prefix)) {
+                        slice = slice[dummy_prefix.len..];
                     }
                     saw_content = true;
-                    appendUnescaped(out_opt, &out_len, slice, escape_ws);
+                    try appendUnescapedChecked(out_opt, &out_len, slice, escape_ws);
                     i += 1;
                 },
                 .byte => {
@@ -416,7 +417,7 @@ pub const TvocView = struct {
                         const nxt = self.container.pieceAt(ids[j]) catch unreachable;
                         if (nxt.kind != .byte) break;
                     }
-                    self.renderByteRun(ids[i..j], out_opt, &out_len);
+                    try self.renderByteRun(ids[i..j], out_opt, &out_len);
                     saw_content = true;
                     i = j;
                 },
@@ -425,7 +426,7 @@ pub const TvocView = struct {
         return out_len;
     }
 
-    fn renderByteRun(self: TvocView, byte_ids: []const u32, out_opt: ?[]u8, out_len: *usize) void {
+    fn renderByteRun(self: TvocView, byte_ids: []const u32, out_opt: ?[]u8, out_len: *usize) Error!void {
         var idx: usize = 0;
         while (idx < byte_ids.len) {
             var win: [4]u8 = undefined;
@@ -437,13 +438,13 @@ pub const TvocView = struct {
             if (std.unicode.utf8ByteSequenceLength(win[0])) |seq_len| {
                 if (seq_len <= avail) {
                     if (std.unicode.utf8Decode(win[0..seq_len])) |_| {
-                        appendSlice(out_opt, out_len, win[0..seq_len]);
+                        try appendSliceChecked(out_opt, out_len, win[0..seq_len]);
                         idx += seq_len;
                         continue;
                     } else |_| {}
                 }
             } else |_| {}
-            appendSlice(out_opt, out_len, utf8_replacement);
+            try appendSliceChecked(out_opt, out_len, utf8_replacement);
             idx += 1;
         }
     }
@@ -471,7 +472,7 @@ pub fn minWorkBufBytes(text_len: usize, model_type: ModelType) Error!usize {
 }
 
 const UnigramNode = struct {
-    score: f32,
+    score: f64,
     tok_id: u32,
     prev_packed: u32,
 };
@@ -548,25 +549,31 @@ fn isWhitespaceCp(cp: u21) bool {
     };
 }
 
-fn appendUnescaped(out_opt: ?[]u8, out_len: *usize, slice: []const u8, escape_ws: bool) void {
+fn appendUnescapedChecked(out_opt: ?[]u8, out_len: *usize, slice: []const u8, escape_ws: bool) Error!void {
     if (!escape_ws) {
-        appendSlice(out_opt, out_len, slice);
-        return;
+        return appendSliceChecked(out_opt, out_len, slice);
     }
     var i: usize = 0;
     while (i < slice.len) {
+        const next_len = try vocab.addChecked(out_len.*, 1);
         if (i + metaspace.len <= slice.len and
             std.mem.eql(u8, slice[i..][0..metaspace.len], metaspace))
         {
             if (out_opt) |out| out[out_len.*] = ' ';
-            out_len.* += 1;
+            out_len.* = next_len;
             i += metaspace.len;
         } else {
             if (out_opt) |out| out[out_len.*] = slice[i];
-            out_len.* += 1;
+            out_len.* = next_len;
             i += 1;
         }
     }
+}
+
+fn appendSliceChecked(out_opt: ?[]u8, out_len: *usize, src: []const u8) Error!void {
+    const next_len = try vocab.addChecked(out_len.*, src.len);
+    if (out_opt) |out| @memcpy(out[out_len.*..][0..src.len], src);
+    out_len.* = next_len;
 }
 
 fn appendSlice(out_opt: ?[]u8, out_len: *usize, src: []const u8) void {

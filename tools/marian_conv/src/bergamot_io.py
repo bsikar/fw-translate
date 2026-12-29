@@ -143,8 +143,14 @@ def _decode_marian_tensor(
     name: str, dtype: int, shape: tuple[int, ...], buf: bytes
 ) -> MarianTensor:
     """Decode one tensor payload into canonical `[out, in]` int8 or f32 arrays."""
+    if any(dim < 0 for dim in shape):
+        msg = f"negative dimension in shape {shape} for tensor {name}"
+        raise ValueError(msg)
     if dtype == MARIAN_TYPE_INTGEMM8:
         prod = math.prod(shape)
+        if len(buf) < prod + 4:
+            msg = f"truncated intgemm8 payload for {name}: {len(buf)} < {prod + 4}"
+            raise ValueError(msg)
         quant_mult = struct.unpack_from("<f", buf, prod)[0]
         if not math.isfinite(quant_mult) or quant_mult <= 0.0:
             msg = f"invalid quantMult {quant_mult} in tensor {name}"
@@ -162,11 +168,17 @@ def _decode_marian_tensor(
             scale=1.0 / quant_mult,
         )
     if dtype == MARIAN_TYPE_FLOAT32:
+        if len(buf) % 4 != 0 or (shape and len(buf) != math.prod(shape) * 4):
+            msg = f"float32 payload size {len(buf)} does not match shape {shape} for {name}"
+            raise ValueError(msg)
         f32 = np.frombuffer(buf, dtype="<f4").astype(np.float32, copy=True)
         if shape:
             f32 = f32.reshape(shape)
         return MarianTensor(name=name, dtype=dtype, shape=shape, data=f32, scale=1.0)
     if dtype == MARIAN_TYPE_INT8:
+        if shape and len(buf) != math.prod(shape):
+            msg = f"int8 payload size {len(buf)} does not match shape {shape} for {name}"
+            raise ValueError(msg)
         raw_u8 = np.frombuffer(buf, dtype=np.uint8).copy()
         return MarianTensor(name=name, dtype=dtype, shape=shape, data=raw_u8, scale=1.0)
     msg = f"unsupported Marian tensor dtype {dtype:#x} for {name}"
@@ -184,16 +196,25 @@ def parse_marian_binary(raw: bytes) -> MarianModel:
         raise ValueError(msg)
 
     pos = 16
+    if pos + hdr_count * 32 > len(raw):
+        msg = "truncated Marian header table"
+        raise ValueError(msg)
     entries = [struct.unpack_from("<QQQQ", raw, pos + i * 32) for i in range(hdr_count)]
     pos += hdr_count * 32
 
     names: list[str] = []
     for name_len, _, _, _ in entries:
+        if pos + name_len > len(raw):
+            msg = "truncated Marian tensor name table"
+            raise ValueError(msg)
         names.append(raw[pos : pos + name_len].decode("utf-8").rstrip("\x00"))
         pos += name_len
 
     shapes: list[tuple[int, ...]] = []
     for _, _, shape_len, _ in entries:
+        if pos + shape_len * 4 > len(raw):
+            msg = "truncated Marian tensor shape table"
+            raise ValueError(msg)
         shapes.append(struct.unpack_from(f"<{shape_len}i", raw, pos))
         pos += shape_len * 4
 
@@ -234,6 +255,9 @@ def _read_varint(buf: bytes, idx: int) -> tuple[int, int]:
     shift = 0
     val = 0
     while True:
+        if idx >= len(buf) or shift >= 70:
+            msg = "truncated or oversized protobuf varint"
+            raise ValueError(msg)
         byte = buf[idx]
         idx += 1
         val |= (byte & 0x7F) << shift
@@ -254,13 +278,22 @@ def _iter_pb_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
             val, idx = _read_varint(buf, idx)
             out.append((field_no, wire_type, val))
         elif wire_type == _PB_WIRE_F64:
+            if idx + 8 > len(buf):
+                msg = "truncated protobuf fixed64 field"
+                raise ValueError(msg)
             out.append((field_no, wire_type, buf[idx : idx + 8]))
             idx += 8
         elif wire_type == _PB_WIRE_BYTES:
             ln, idx = _read_varint(buf, idx)
+            if idx + ln > len(buf):
+                msg = "truncated protobuf length-delimited field"
+                raise ValueError(msg)
             out.append((field_no, wire_type, buf[idx : idx + ln]))
             idx += ln
         elif wire_type == _PB_WIRE_F32:
+            if idx + 4 > len(buf):
+                msg = "truncated protobuf fixed32 field"
+                raise ValueError(msg)
             out.append((field_no, wire_type, buf[idx : idx + 4]))
             idx += 4
         else:
@@ -302,7 +335,13 @@ def parse_spm(raw: bytes) -> SpmVocab:
 
     model_type_raw = tspec.get(3, 1)
     sp_type = model_type_raw if isinstance(model_type_raw, int) else 1
-    tvoc_model_type = 0 if sp_type == 1 else 1
+    if sp_type == 1:
+        tvoc_model_type = 0
+    elif sp_type == 2:
+        tvoc_model_type = 1
+    else:
+        msg = f"unsupported SentencePiece model_type={sp_type} (only UNIGRAM=1 and BPE=2 supported)"
+        raise ValueError(msg)
     return SpmVocab(
         model_type=tvoc_model_type,
         pieces=pieces,

@@ -555,9 +555,10 @@ pub fn writeContainerWithVocabAndShortlist(
     const weights_off = alignUp4(header_bytes + dir_bytes);
     if (out.len < weights_off) return Error.InvalidSize;
 
+    const max_tensors = comptime expectedTensorCount(max_layers, max_layers);
     var cursor: usize = weights_off;
-    var offs: [512]u32 = undefined;
-    var lens: [512]u32 = @splat(0);
+    var offs: [max_tensors]u32 = undefined;
+    var lens: [max_tensors]u32 = @splat(0);
     if (exp_count > offs.len) return Error.InvalidSize;
 
     for (inputs, 0..) |inp, idx| {
@@ -579,8 +580,10 @@ pub fn writeContainerWithVocabAndShortlist(
         }
 
         const aligned_cursor = std.math.add(usize, cursor, 3) catch return Error.InvalidSize;
-        cursor = aligned_cursor & ~@as(usize, 3);
-        if (cursor > out.len) return Error.InvalidSize;
+        const next_cursor = aligned_cursor & ~@as(usize, 3);
+        if (next_cursor > out.len) return Error.InvalidSize;
+        if (next_cursor > cursor) @memset(out[cursor..next_cursor], 0);
+        cursor = next_cursor;
         const start_off_u32 = std.math.cast(u32, cursor) orelse return Error.InvalidSize;
         if (inp.dtype == .i8) {
             const len_u32 = std.math.cast(u32, inp.i8_data.len) orelse return Error.InvalidSize;
@@ -732,7 +735,7 @@ fn writeDesc(
 
 fn validateSpan(off: u32, len: u32, min_off: usize, max_off: usize) Error!void {
     if (off == 0 and len == 0) return;
-    if (off < min_off) return Error.ValidationFailed;
+    if (len == 0 or off < min_off) return Error.ValidationFailed;
     const end = try checkedAdd(@as(usize, off), len);
     if (end > max_off) return Error.InvalidSize;
 }

@@ -19,6 +19,7 @@ pub const Language = sidecar.Language;
 pub const max_entries: usize = 64;
 pub const max_pool_bytes: usize = 2048;
 pub const max_plan_items: usize = 64;
+pub const max_candidates: usize = 128;
 pub const placeholder_len: usize = 7; // "__G00__" .. "__G63__".
 
 /// Canonical honorific policy applied uniformly when substituting and restoring names.
@@ -161,6 +162,7 @@ pub const SubstitutionPlan = struct {
 
     /// Encode plan entries into flat little-endian bytes (`4 * count` bytes).
     pub fn serialize(self: *const SubstitutionPlan, out: []u8) Error!usize {
+        if (self.count > max_plan_items) return Error.InvalidArg;
         const need = self.count * 4;
         if (out.len < need) return Error.InvalidSize;
         var i: usize = 0;
@@ -219,7 +221,8 @@ pub const GlossaryView = struct {
         var pool_bytes: usize = 0;
 
         var lines = std.mem.splitScalar(u8, bytes, '\n');
-        while (lines.next()) |raw_line| {
+        var line_idx: usize = 0;
+        while (lines.next()) |raw_line| : (line_idx += 1) {
             const line = stripTrailingCr(raw_line);
             if (line.len == 0) continue;
             if (line[0] == '#') {
@@ -227,6 +230,16 @@ pub const GlossaryView = struct {
                 continue;
             }
             const pair = try parseTsvEntryLine(line);
+            // Reject duplicate source keys without dynamic allocation.
+            var prev_lines = std.mem.splitScalar(u8, bytes, '\n');
+            var prev_idx: usize = 0;
+            while (prev_idx < line_idx) : (prev_idx += 1) {
+                const prev_raw = prev_lines.next() orelse break;
+                const prev_line = stripTrailingCr(prev_raw);
+                if (prev_line.len == 0 or prev_line[0] == '#') continue;
+                const prev_pair = try parseTsvEntryLine(prev_line);
+                if (std.mem.eql(u8, prev_pair.source, pair.source)) return Error.InvalidArg;
+            }
             if (entry_count == std.math.maxInt(u16)) return Error.InvalidSize;
             entry_count += 1;
             pool_bytes = std.math.add(usize, pool_bytes, pair.source.len + pair.english.len) catch
@@ -416,11 +429,26 @@ pub const GlossaryTable = struct {
     /// Add a new term or replace an existing term's English mapping directly in place.
     pub fn upsert(self: *GlossaryTable, source_utf8: []const u8, english_utf8: []const u8) Error!void {
         try validateTsvField(source_utf8);
+        if (source_utf8[0] == '#') return Error.InvalidArg;
         try validateTsvField(english_utf8);
         if (source_utf8.len > max_pool_bytes or english_utf8.len > max_pool_bytes) {
             return Error.InvalidSize;
         }
+        if (slicesOverlap(source_utf8, &self.pool) or slicesOverlap(english_utf8, &self.pool)) {
+            return self.upsertAliased(source_utf8, english_utf8);
+        }
+        return self.upsertUnaliased(source_utf8, english_utf8);
+    }
 
+    noinline fn upsertAliased(self: *GlossaryTable, source_utf8: []const u8, english_utf8: []const u8) Error!void {
+        var src_copy: [max_pool_bytes]u8 = undefined;
+        var eng_copy: [max_pool_bytes]u8 = undefined;
+        @memcpy(src_copy[0..source_utf8.len], source_utf8);
+        @memcpy(eng_copy[0..english_utf8.len], english_utf8);
+        return self.upsertUnaliased(src_copy[0..source_utf8.len], eng_copy[0..english_utf8.len]);
+    }
+
+    fn upsertUnaliased(self: *GlossaryTable, source_utf8: []const u8, english_utf8: []const u8) Error!void {
         var match_idx: ?u16 = null;
         var i: u16 = 0;
         while (i < self.entry_count) : (i += 1) {
@@ -469,7 +497,7 @@ pub const GlossaryTable = struct {
                 .eng_len = @intCast(english_utf8.len),
             };
             self.pool_used = @intCast(compacted_used + new_pair_bytes);
-            self.revision +%= 1;
+            self.revision = bumpRevision(self.revision);
             return;
         }
 
@@ -488,7 +516,7 @@ pub const GlossaryTable = struct {
         };
         self.entry_count += 1;
         self.pool_used = eng_off + @as(u16, @intCast(english_utf8.len));
-        self.revision +%= 1;
+        self.revision = bumpRevision(self.revision);
     }
 
     /// Persist this series glossary as plain UTF-8 TSV (`source\ttarget\n`) with optional `#` metadata comments.
@@ -634,19 +662,21 @@ fn restoreTextImpl(
     if (plan.count > max_plan_items) return Error.InvalidArg;
 
     // Pass 1 validates every placeholder token and checks output capacity before any write.
+    // Out-of-range placeholder tokens (e.g. NMT hallucinated `__G09__`) are preserved literally.
     var need_len: usize = 0;
     var cursor: usize = 0;
     while (cursor < eng_utf8.len) {
         if (parsePlaceholderToken(eng_utf8[cursor..])) |slot_idx| {
-            if (slot_idx >= plan.count) return Error.InvalidArg;
-            const item = plan.items[slot_idx];
-            const base = try source.englishAt(item.entry_index);
-            const suffix = honorificToAppend(base, item.honorific);
-            need_len = std.math.add(usize, need_len, base.len + suffix.len) catch return Error.InvalidSize;
-            cursor += placeholder_len;
-            continue;
+            if (slot_idx < plan.count) {
+                const item = plan.items[slot_idx];
+                const base = try source.englishAt(item.entry_index);
+                const suffix = honorificToAppend(base, item.honorific);
+                need_len = std.math.add(usize, need_len, base.len + suffix.len) catch return Error.InvalidSize;
+                cursor += placeholder_len;
+                continue;
+            }
         }
-        need_len += 1;
+        need_len = std.math.add(usize, need_len, 1) catch return Error.InvalidSize;
         cursor += 1;
     }
     if (need_len > out_restored.len) return Error.InvalidSize;
@@ -655,17 +685,19 @@ fn restoreTextImpl(
     cursor = 0;
     while (cursor < eng_utf8.len) {
         if (parsePlaceholderToken(eng_utf8[cursor..])) |slot_idx| {
-            const item = plan.items[slot_idx];
-            const base = try source.englishAt(item.entry_index);
-            const suffix = honorificToAppend(base, item.honorific);
-            @memcpy(out_restored[out_len..][0..base.len], base);
-            out_len += base.len;
-            if (suffix.len > 0) {
-                @memcpy(out_restored[out_len..][0..suffix.len], suffix);
-                out_len += suffix.len;
+            if (slot_idx < plan.count) {
+                const item = plan.items[slot_idx];
+                const base = try source.englishAt(item.entry_index);
+                const suffix = honorificToAppend(base, item.honorific);
+                @memcpy(out_restored[out_len..][0..base.len], base);
+                out_len += base.len;
+                if (suffix.len > 0) {
+                    @memcpy(out_restored[out_len..][0..suffix.len], suffix);
+                    out_len += suffix.len;
+                }
+                cursor += placeholder_len;
+                continue;
             }
-            cursor += placeholder_len;
-            continue;
         }
         out_restored[out_len] = eng_utf8[cursor];
         out_len += 1;
@@ -679,6 +711,20 @@ fn stripTrailingCr(line: []const u8) []const u8 {
         return line[0 .. line.len - 1];
     }
     return line;
+}
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
+
+fn bumpRevision(rev: u32) u32 {
+    const next = rev +% 1;
+    return if (next == 0) 1 else next;
 }
 
 fn validateTsvField(field: []const u8) Error!void {
@@ -750,7 +796,7 @@ pub fn extractCandidates(
     bubble_texts: []const []const u8,
     out_candidates: []Candidate,
 ) Error!usize {
-    const raw_cap = 128;
+    const raw_cap = max_candidates;
     var stems: [raw_cap][]const u8 = undefined;
     var counts: [raw_cap]u16 = @splat(0);
     var saw_hon: [raw_cap]bool = @splat(false);

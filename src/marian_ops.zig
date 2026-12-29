@@ -232,17 +232,42 @@ pub fn layerNorm(
 /// In-place numerically stable softmax over `scores[0..len]`.
 pub fn softmaxInPlace(scores: []f32) void {
     if (scores.len == 0) return;
-    var max_v: f32 = scores[0];
-    for (scores[1..]) |v| {
-        if (v > max_v) max_v = v;
+    var pos_inf_count: usize = 0;
+    var has_finite = false;
+    var max_v: f32 = 0.0;
+    for (scores) |v| {
+        if (std.math.isNan(v)) continue;
+        if (std.math.isPositiveInf(v)) {
+            pos_inf_count += 1;
+            continue;
+        }
+        if (std.math.isNegativeInf(v)) continue;
+        if (!has_finite or v > max_v) {
+            max_v = v;
+            has_finite = true;
+        }
+    }
+    if (pos_inf_count > 0) {
+        const w: f32 = @floatCast(1.0 / @as(f64, @floatFromInt(pos_inf_count)));
+        for (scores) |*v| {
+            v.* = if (std.math.isPositiveInf(v.*)) w else 0.0;
+        }
+        return;
+    }
+    if (!has_finite) {
+        @memset(scores, 0.0);
+        return;
     }
     var sum: f64 = 0.0;
     for (scores) |*v| {
-        const e = expNegF32(v.* - max_v);
+        const e = if (std.math.isNan(v.*) or std.math.isNegativeInf(v.*)) 0.0 else expNegF32(v.* - max_v);
         v.* = e;
         sum += @as(f64, e);
     }
-    if (sum <= 0.0) return;
+    if (sum <= 0.0) {
+        @memset(scores, 0.0);
+        return;
+    }
     const inv_sum: f32 = @floatCast(1.0 / sum);
     for (scores) |*v| {
         v.* *= inv_sum;
@@ -284,16 +309,18 @@ pub fn embedToken(
     } else {
         const half_d = d_model / 2;
         const pos_f: f32 = @floatFromInt(pos);
-        // Marian / Vaswani sinusoidal positions: sin in first/even or paired dims.
-        // Convention: dims [0 .. half_d) = sin(pos / 10000^(2k/d)), [half_d .. d_model) = cos(...),
-        // matching HuggingFace MarianSinusoidalPositionalEmbedding.
+        // Marian / Bergamot sinusoidal positions: log(10000) / (half_d - 1) across
+        // [0 .. half_d) = sin, [half_d .. 2*half_d) = cos, and 0.0 for any odd trailing dim.
         var i: usize = 0;
         while (i < d_model) : (i += 1) {
             const ef = @as(f32, @floatFromInt(@as(i16, w_row[i]) - @as(i16, embed_zp))) * embed_scale;
             var pval: f32 = 0.0;
-            if (half_d > 0) {
+            if (half_d > 0 and i < half_d * 2) {
                 const pair_idx = if (i < half_d) i else i - half_d;
-                const exponent = -9.210340371976184 * @as(f32, @floatFromInt(pair_idx * 2)) / @as(f32, @floatFromInt(d_model));
+                const exponent: f32 = if (half_d > 1)
+                    -9.210340371976184 * @as(f32, @floatFromInt(pair_idx)) / @as(f32, @floatFromInt(half_d - 1))
+                else
+                    0.0;
                 const angle = pos_f * expNegF32(exponent);
                 pval = if (i < half_d) sinF32(angle) else cosF32(angle);
             }
@@ -322,9 +349,12 @@ pub fn embedZeroToken(
     var i: usize = 0;
     while (i < d_model) : (i += 1) {
         var pval: f32 = 0.0;
-        if (half_d > 0) {
+        if (half_d > 0 and i < half_d * 2) {
             const pair_idx = if (i < half_d) i else i - half_d;
-            const exponent = -9.210340371976184 * @as(f32, @floatFromInt(pair_idx * 2)) / @as(f32, @floatFromInt(d_model));
+            const exponent: f32 = if (half_d > 1)
+                -9.210340371976184 * @as(f32, @floatFromInt(pair_idx)) / @as(f32, @floatFromInt(half_d - 1))
+            else
+                0.0;
             const angle = pos_f * expNegF32(exponent);
             pval = if (i < half_d) sinF32(angle) else cosF32(angle);
         }
@@ -333,17 +363,24 @@ pub fn embedZeroToken(
 }
 
 /// Pure IEEE-754 `sqrt(x)` for `x >= 0.0` avoiding external `libm` calls.
-pub fn sqrtF32(x: f32) f32 {
-    if (!std.math.isFinite(x)) return if (std.math.isNan(x) or x < 0.0) 0.0 else x;
-    if (x <= 0.0) return 0.0;
-    const bits: u32 = @bitCast(x);
+pub fn sqrtF32(x_in: f32) f32 {
+    if (!std.math.isFinite(x_in)) return if (std.math.isNan(x_in) or x_in < 0.0) 0.0 else x_in;
+    if (x_in <= 0.0) return 0.0;
+    var x = x_in;
+    var scale: f32 = 1.0;
+    var bits: u32 = @bitCast(x);
+    if (((bits >> 23) & 0xFF) == 0) {
+        x *= 16777216.0; // 2^24 normalizes all subnormal f32 values.
+        scale = 1.0 / 4096.0; // 2^-12 restores exact square root magnitude.
+        bits = @bitCast(x);
+    }
     const guess_bits: u32 = 0x1FBD_1DF5 +% (bits >> 1);
     var y: f32 = @bitCast(guess_bits);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);
-    return y;
+    return y * scale;
 }
 
 /// Pure IEEE-754 `exp(d)` for `d <= 0.0` avoiding external `libm` calls.

@@ -33,6 +33,7 @@ class QatConfig:
     seed: int = 42
     quant_bits: int = 8
     device: str = "auto"
+    allow_synthetic_demo: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,12 @@ def run_qat_finetune(cfg: QatConfig) -> QatSummary:
     import torch.nn.functional as torch_f  # noqa: PLC0415
     from torch import nn  # noqa: PLC0415
 
+    if not cfg.allow_synthetic_demo:
+        msg = (
+            "run_qat_finetune exercises a synthetic dummy CNN rather than real PaddleOCR weights; "
+            "pass allow_synthetic_demo=True / --allow-synthetic-demo to run the synthetic smoke demo"
+        )
+        raise ValueError(msg)
     if cfg.task not in ("det", "ocr"):
         msg = f"unsupported QAT task {cfg.task!r}; expected 'det' or 'ocr'"
         raise ValueError(msg)
@@ -169,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--allow-synthetic-demo", action="store_true")
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args(argv)
     summary = run_qat_finetune(
@@ -179,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             lr=args.lr,
             seed=args.seed,
             device=args.device,
+            allow_synthetic_demo=args.allow_synthetic_demo,
         )
     )
     text = json.dumps(asdict(summary), indent=2)

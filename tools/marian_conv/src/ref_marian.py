@@ -46,7 +46,8 @@ _FW_ASCII_LO = 0xFF01
 _FW_ASCII_HI = 0xFF5E
 _FW_SPACE = 0x3000
 _NBSP = 0x00A0
-_MAX_PIECE_CP = 48
+_MAX_PIECE_BYTES = 256
+_UNK_SURFACE = " \u2047 "
 _SIGMOID_CLAMP = 87.0
 _ACT_QMAX = 127.0
 _ROUND_HALF = 0.5
@@ -110,8 +111,10 @@ class TvocReader:
             )
             txt = raw[pool_off + t_off : pool_off + t_off + t_len].decode("utf-8")
             pieces.append(TvocPiece(text=txt, kind=kind, score=score))
-            if kind == _KIND_NORMAL and txt not in piece_to_id:
-                piece_to_id[txt] = idx
+            if kind == _KIND_NORMAL:
+                prev_id = piece_to_id.get(txt)
+                if prev_id is None or score > pieces[prev_id].score:
+                    piece_to_id[txt] = idx
             elif kind == _KIND_USER_DEFINED:
                 user_defined.append((txt, idx))
             elif (
@@ -197,7 +200,11 @@ class TvocReader:
             if prevs[pos] < 0 and pos > 0:
                 continue
             has_single = False
-            for end in range(pos + 1, min(n + 1, pos + _MAX_PIECE_CP + 1)):
+            byte_len = 0
+            for end in range(pos + 1, n + 1):
+                byte_len += len(seg[end - 1].encode("utf-8"))
+                if byte_len > _MAX_PIECE_BYTES:
+                    break
                 pid = self.piece_to_id.get(seg[pos:end])
                 if pid is None:
                     continue
@@ -249,8 +256,53 @@ class TvocReader:
                 last_unk = True
         return out
 
+    def _encode_bpe_segment(self, seg: str) -> list[int]:
+        """Run SentencePiece BPE merge encoding matching `tokenizer.zig`."""
+        if not seg:
+            return []
+        syms = list(seg)
+        while len(syms) > 1:
+            best_idx = -1
+            best_score = 0.0
+            for i in range(len(syms) - 1):
+                merged = syms[i] + syms[i + 1]
+                if len(merged.encode("utf-8")) > _MAX_PIECE_BYTES:
+                    continue
+                pid = self.piece_to_id.get(merged)
+                if pid is None:
+                    continue
+                sc = self.pieces[pid].score
+                if best_idx < 0 or sc > best_score:
+                    best_idx = i
+                    best_score = sc
+            if best_idx < 0:
+                break
+            syms[best_idx] = syms[best_idx] + syms[best_idx + 1]
+            del syms[best_idx + 1]
+
+        out: list[int] = []
+        byte_fb = (self.flags & TVOC_FLAG_BYTE_FALLBACK) != 0
+        last_unk = False
+        for sym in syms:
+            pid = self.piece_to_id.get(sym)
+            if pid is not None:
+                out.append(pid)
+                last_unk = False
+            elif byte_fb:
+                out.extend(self.byte_lookup.get(b, self.unk_id) for b in sym.encode("utf-8"))
+                last_unk = False
+            elif not last_unk:
+                out.append(self.unk_id)
+                last_unk = True
+        return out
+
+    def _encode_segment(self, seg: str) -> list[int]:
+        if self.model_type == 1:
+            return self._encode_bpe_segment(seg)
+        return self._encode_unigram_segment(seg)
+
     def encode(self, text: str, *, add_eos: bool = True) -> list[int]:
-        """Encode raw UTF-8 text using the `TVOC` Unigram + user-defined rules."""
+        """Encode raw UTF-8 text using the `TVOC` Unigram/BPE + user-defined rules."""
         norm = self.normalize(text)
         ids: list[int] = []
         pos = 0
@@ -263,24 +315,23 @@ class TvocReader:
                     break
             if matched_ud is not None:
                 if pos > seg_start:
-                    ids.extend(self._encode_unigram_segment(norm[seg_start:pos]))
+                    ids.extend(self._encode_segment(norm[seg_start:pos]))
                 ids.append(matched_ud[1])
                 pos += len(matched_ud[0])
                 seg_start = pos
             else:
                 pos += 1
         if pos > seg_start:
-            ids.extend(self._encode_unigram_segment(norm[seg_start:pos]))
+            ids.extend(self._encode_segment(norm[seg_start:pos]))
         if add_eos:
             ids.append(self.eos_id)
         return ids
 
     def decode(self, ids: list[int]) -> str:
         """Decode token IDs back to UTF-8 text matching `tokenizer.zig`."""
-        strip_dummy = (self.flags & TVOC_FLAG_ADD_DUMMY_PREFIX) != 0 and (
-            self.flags & TVOC_FLAG_ESCAPE_WS
-        ) != 0
+        strip_dummy = (self.flags & TVOC_FLAG_ADD_DUMMY_PREFIX) != 0
         escape_ws = (self.flags & TVOC_FLAG_ESCAPE_WS) != 0
+        dummy_prefix = METASPACE if escape_ws else " "
         parts: list[str] = []
         byte_run = bytearray()
         saw_content = False
@@ -293,12 +344,12 @@ class TvocReader:
             if piece.kind in (_KIND_CONTROL, _KIND_UNUSED):
                 continue
             if piece.kind == _KIND_UNKNOWN:
-                parts.append("<unk>")
+                parts.append(_UNK_SURFACE)
                 saw_content = True
             elif piece.kind in (_KIND_NORMAL, _KIND_USER_DEFINED):
                 txt = piece.text
-                if not saw_content and strip_dummy and txt.startswith(METASPACE):
-                    txt = txt[len(METASPACE) :]
+                if not saw_content and strip_dummy and txt.startswith(dummy_prefix):
+                    txt = txt[len(dummy_prefix) :]
                 parts.append(txt.replace(METASPACE, " ") if escape_ws else txt)
                 saw_content = True
             elif piece.kind == _KIND_BYTE:
@@ -640,7 +691,8 @@ class TmntRunner:
 
             logits = self._matvec(x, 2, 3)
             next_tok = int(np.argmax(logits))
-            top_indices = np.argsort(logits)[-top_k:][::-1]
+            order = sorted(range(len(logits)), key=lambda idx: (-float(logits[idx]), idx))
+            top_indices = order[:top_k]
             steps.append(
                 {
                     "step": pos,

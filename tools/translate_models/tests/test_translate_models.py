@@ -71,11 +71,30 @@ class TranslateModelsTest(unittest.TestCase):
         self._expect_value_error(decode_tchr, bytes(tampered))
 
     def test_tchr_rejects_bad_blank_or_header_magic(self) -> None:
-        """TCHR encoder and decoder reject non-empty blank entries and corrupt magic."""
+        """TCHR encoder and decoder reject non-empty blank entries, bad magic, and OOB fields."""
         self._expect_value_error(encode_tchr, ["x", "y"], ocr_model=OCR_MODEL_KOREAN)
         raw = bytearray(encode_tchr(["", "a"], ocr_model=OCR_MODEL_KOREAN))
         struct.pack_into("<I", raw, 0, 0x12345678)
         self._expect_value_error(decode_tchr, bytes(raw))
+
+        # Invalid ocr_model=9 with valid CRC must be rejected by decode_tchr.
+        bad_ocr = bytearray(encode_tchr(["", "a"], ocr_model=OCR_MODEL_KOREAN))
+        bad_ocr[16] = 9
+        struct.pack_into("<I", bad_ocr, 12, 0)
+        import zlib
+        struct.pack_into("<I", bad_ocr, 12, zlib.crc32(bad_ocr) & 0xFFFFFFFF)
+        self._expect_value_error(decode_tchr, bytes(bad_ocr))
+
+        # Double-embedding TCHR into NPU1 or bogus region_count must raise ValueError.
+        base_npub = TestVelaCompatAndQatHelpers._build_synthetic_npub()
+        tchr_raw = encode_tchr(["", "a"], ocr_model=OCR_MODEL_KOREAN)
+        merged = embed_tchr_in_npub(base_npub, tchr_raw)
+        self._expect_value_error(embed_tchr_in_npub, merged, tchr_raw)
+
+        bad_rc = bytearray(base_npub)
+        struct.pack_into("<I", bad_rc, 12, 99)
+        struct.pack_into("<I", bad_rc, 28, fnv1a32(bytes(bad_rc[32:])))
+        self._expect_value_error(extract_tchr_from_npub, bytes(bad_rc))
 
     def test_script_pruning_keeps_core_characters(self) -> None:
         """Japanese, Korean, and Chinese pruning rules retain blank, space, and script chars."""
@@ -243,6 +262,14 @@ class TestVelaCompatAndQatHelpers(unittest.TestCase):
         _expect(abs(scale - 0.1) < _SCALE_TOL, f"scale mismatch: {scale}")
         _expect(abs(q[0] - (-12.7)) < _QUANT_TOL, f"q[0] mismatch: {q[0]}")
         _expect(abs(q[-1] - 12.7) < _QUANT_TOL, f"q[-1] mismatch: {q[-1]}")
+
+        # build_ja_char_pool includes prolonged sound mark, vu, and iteration mark.
+        from ja_vertical_adapt import build_ja_char_pool  # noqa: PLC0415
+
+        pool = build_ja_char_pool(["", "\u30fc", "\u30f4", "\u3005", "\u3042"])
+        _expect("\u30fc" in pool, "missing katakana prolonged sound mark U+30FC")
+        _expect("\u30f4" in pool, "missing katakana vu U+30F4")
+        _expect("\u3005" in pool, "missing kanji iteration mark U+3005")
 
 
 if __name__ == "__main__":

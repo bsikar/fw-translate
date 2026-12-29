@@ -206,8 +206,10 @@ fn evalBubbleOcrAndNmt(
     const tok_work_bytes = tok_mod.minWorkBufBytes(ocr_hyp.len, .unigram) catch return error.TranslateTokWorkFailed;
     const tok_work = try allocator.alloc(u8, @max(tok_work_bytes, 64));
     defer allocator.free(tok_work);
-    var enc_ids: [32]u32 = undefined;
-    const enc_count = tok_view.encode(ocr_hyp, tok_mod.enc_add_eos, tok_work, &enc_ids) catch {
+    const enc_cap = @max(ocr_hyp.len * 3 + 16, 32);
+    const enc_ids = try allocator.alloc(u32, enc_cap);
+    defer allocator.free(enc_ids);
+    const enc_count = tok_view.encode(ocr_hyp, tok_mod.enc_add_eos, tok_work, enc_ids) catch {
         return error.TranslateTokEncodeFailed;
     };
     const model_src_ids = if (enc_count > 0) enc_ids[0..enc_count] else nmt_case.src_ids;

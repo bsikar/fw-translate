@@ -29,7 +29,7 @@ pub fn crc32(bytes: []const u8) u32 {
 /// as zero bytes (used to hash headers carrying an embedded CRC-32 field).
 pub fn crc32WithZeroWindow(bytes: []const u8, zero_start: usize, zero_len: usize) u32 {
     var crc: u32 = 0xFFFF_FFFF;
-    const zero_end = zero_start + zero_len;
+    const zero_end = zero_start +| zero_len;
     for (bytes, 0..) |raw_byte, i| {
         const byte = if (i >= zero_start and i < zero_end) 0 else raw_byte;
         crc = stepByte(crc, byte);
