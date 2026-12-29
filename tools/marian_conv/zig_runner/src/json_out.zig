@@ -15,18 +15,15 @@ pub fn writeJsonEscapedString(out: *std.Io.Writer, text: []const u8) !void {
             i += 1;
             continue;
         };
-        const cp: u21 = if (i + cp_len <= text.len)
-            std.unicode.utf8Decode(text[i .. i + cp_len]) catch blk: {
-                i += 1;
-                break :blk 0xFFFD;
-            }
-        else blk: {
-            i += 1;
-            break :blk 0xFFFD;
-        };
-        if (cp != 0xFFFD or (i + cp_len <= text.len and std.mem.eql(u8, text[i .. i + cp_len], "\xef\xbf\xbd"))) {
-            i += cp_len;
-        }
+        const decoded: struct { cp: u21, adv: usize } = if (i + cp_len <= text.len)
+            if (std.unicode.utf8Decode(text[i .. i + cp_len])) |c|
+                .{ .cp = c, .adv = cp_len }
+            else |_|
+                .{ .cp = 0xFFFD, .adv = 1 }
+        else
+            .{ .cp = 0xFFFD, .adv = 1 };
+        const cp = decoded.cp;
+        i += decoded.adv;
         switch (cp) {
             '"' => try out.writeAll("\\\""),
             '\\' => try out.writeAll("\\\\"),

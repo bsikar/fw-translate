@@ -389,9 +389,12 @@ fn refEmbed(view: cont.TmntView, tok: u32, pos: usize, d: usize, scale_emb: bool
         var pv: f64 = 0.0;
         if (pos_ref.dtype == .f32) {
             pv = @as(f64, view.f32At(pos_ref, pos * d + i));
-        } else if (half > 0) {
+        } else if (half > 0 and i < half * 2) {
             const pair_idx = if (i < half) i else i - half;
-            const exponent = -@as(f64, @floatFromInt(pair_idx * 2)) * @log(@as(f64, 10000.0)) / @as(f64, @floatFromInt(d));
+            const exponent: f64 = if (half > 1)
+                -@as(f64, @floatFromInt(pair_idx)) * @log(@as(f64, 10000.0)) / @as(f64, @floatFromInt(half - 1))
+            else
+                0.0;
             const angle = @as(f64, @floatFromInt(pos)) * std.math.exp(exponent);
             pv = if (i < half) std.math.sin(angle) else std.math.cos(angle);
         }

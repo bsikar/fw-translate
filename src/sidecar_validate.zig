@@ -185,7 +185,9 @@ pub fn validateWireTables(
                     eng,
                 );
                 expected_lb += b.line_count;
-            } else if (b.line_count != 0 or b.english_text_len != 0 or b.font_size_px != 0) {
+            } else if (b.line_count != 0 or b.first_line_break != 0 or
+                b.english_text_off != 0 or b.english_text_len != 0 or b.font_size_px != 0)
+            {
                 return Error.ValidationFailed;
             }
         }
@@ -238,7 +240,9 @@ fn validateUntranslatedBubble(page: PageEntry, b: BubbleRecord, text_pool: []con
         &b.reserved,
         b.english_text_len,
     );
-    if (b.line_count != 0 or b.english_text_len != 0 or b.font_size_px != 0) {
+    if (b.line_count != 0 or b.first_line_break != 0 or
+        b.english_text_off != 0 or b.english_text_len != 0 or b.font_size_px != 0)
+    {
         return Error.ValidationFailed;
     }
     const src = try sliceTextPool(text_pool, b.source_text_off, b.source_text_len);

@@ -236,16 +236,35 @@ def _emit_spatial_op(
         state.tensors[out_name] = tf.reduce_mean(x, axis=[1, 2], keepdims=True)  # type: ignore[attr-defined]
     else:
         pads = list(at.get("pads", [0, 0, 0, 0]))  # type: ignore[call-overload]
-        if any(p > 0 for p in pads):
-            x = tf.pad(x, [[0, 0], [pads[0], pads[2]], [pads[1], pads[3]], [0, 0]])  # type: ignore[attr-defined]
+        count_include_pad = int(at.get("count_include_pad", 0))  # type: ignore[arg-type]
         ksize = tuple(at["kernel_shape"])  # type: ignore[arg-type]
         strides = tuple(at.get("strides", [1, 1]))  # type: ignore[arg-type]
-        state.tensors[out_name] = tf.nn.avg_pool2d(  # type: ignore[attr-defined]
-            x,
-            ksize=ksize,
-            strides=strides,
-            padding="VALID",
-        )
+        if any(p > 0 for p in pads):
+            pad_spec = [[0, 0], [pads[0], pads[2]], [pads[1], pads[3]], [0, 0]]
+            x_pad = tf.pad(x, pad_spec)  # type: ignore[attr-defined]
+            pooled = tf.nn.avg_pool2d(  # type: ignore[attr-defined]
+                x_pad,
+                ksize=ksize,
+                strides=strides,
+                padding="VALID",
+            )
+            if count_include_pad == 0:
+                ones = tf.ones_like(x[:, :, :, :1])  # type: ignore[attr-defined]
+                valid_frac = tf.nn.avg_pool2d(  # type: ignore[attr-defined]
+                    tf.pad(ones, pad_spec),  # type: ignore[attr-defined]
+                    ksize=ksize,
+                    strides=strides,
+                    padding="VALID",
+                )
+                pooled = pooled / tf.maximum(valid_frac, 1e-6)  # type: ignore[attr-defined]
+            state.tensors[out_name] = pooled
+        else:
+            state.tensors[out_name] = tf.nn.avg_pool2d(  # type: ignore[attr-defined]
+                x,
+                ksize=ksize,
+                strides=strides,
+                padding="VALID",
+            )
     state.is_nhwc[out_name] = True
 
 
@@ -603,25 +622,104 @@ def export_int8_tflite(
     }
 
 
+def _slice_onnx_param_by_name(
+    model: object,
+    name: str,
+    idx: object,
+    out_dim: int,
+    *,
+    numpy_helper: object,
+    trans_b: bool = False,
+) -> bool:
+    """Slice a single named ONNX initializer or Constant node along the output-class axis."""
+    for init in model.graph.initializer:  # type: ignore[attr-defined]
+        if init.name != name:
+            continue
+        arr = numpy_helper.to_array(init)  # type: ignore[attr-defined]
+        if arr.ndim == _NDIM_2D:
+            axis = 0 if trans_b else 1
+            if arr.shape[axis] == out_dim:
+                sliced = (arr[idx, :] if axis == 0 else arr[:, idx]).copy()
+                init.CopyFrom(numpy_helper.from_array(sliced, name))  # type: ignore[attr-defined]
+                return True
+        elif arr.ndim == 1 and arr.shape[0] == out_dim:
+            sliced = arr[idx].copy()
+            init.CopyFrom(numpy_helper.from_array(sliced, name))  # type: ignore[attr-defined]
+            return True
+    for node in model.graph.node:  # type: ignore[attr-defined]
+        if node.op_type == "Constant" and node.output and node.output[0] == name:
+            arr = numpy_helper.to_array(node.attribute[0].t)  # type: ignore[attr-defined]
+            if arr.ndim == _NDIM_2D:
+                axis = 0 if trans_b else 1
+                if arr.shape[axis] == out_dim:
+                    sliced = (arr[idx, :] if axis == 0 else arr[:, idx]).copy()
+                    node.attribute[0].t.CopyFrom(numpy_helper.from_array(sliced, name))  # type: ignore[attr-defined]
+                    return True
+            elif arr.ndim == 1 and arr.shape[0] == out_dim:
+                sliced = arr[idx].copy()
+                node.attribute[0].t.CopyFrom(numpy_helper.from_array(sliced, name))  # type: ignore[attr-defined]
+                return True
+    return False
+
+
 def prune_onnx_classifier_head(
     onnx_path: Path,
     keep_class_ids: list[int],
     out_onnx_path: Path,
 ) -> None:
-    """Slice final CTC linear head weights and biases to `keep_class_ids`."""
+    """Slice ONLY the final CTC linear head weights and biases traced from `graph.output[0]`."""
     np, (onnx, numpy_helper, _ort), _tf, _keras, _f32 = _onnx_deps()
     model = onnx.load(str(onnx_path))  # type: ignore[attr-defined]
     out_dim = model.graph.output[0].type.tensor_type.shape.dim[-1].dim_value
     idx = np.array(keep_class_ids, dtype=np.int64)  # type: ignore[attr-defined]
-    for node in model.graph.node:
-        if node.op_type == "Constant":
-            arr = numpy_helper.to_array(node.attribute[0].t)  # type: ignore[attr-defined]
-            if arr.ndim == _NDIM_2D and arr.shape[1] == out_dim:
-                sliced = arr[:, idx].copy()
-                node.attribute[0].t.CopyFrom(numpy_helper.from_array(sliced, node.output[0]))  # type: ignore[attr-defined]
-            elif arr.ndim == 1 and arr.shape[0] == out_dim:
-                sliced = arr[idx].copy()
-                node.attribute[0].t.CopyFrom(numpy_helper.from_array(sliced, node.output[0]))  # type: ignore[attr-defined]
+
+    producers = {o: n for n in model.graph.node for o in n.output if o}
+    cur_name = model.graph.output[0].name
+    sliced_any = False
+
+    # Walk backward from graph.output[0] through Softmax / Identity / Add(bias) to MatMul/Gemm.
+    visited: set[str] = set()
+    while cur_name and cur_name not in visited:
+        visited.add(cur_name)
+        node = producers.get(cur_name)
+        if node is None:
+            break
+        if node.op_type in ("Softmax", "Identity"):
+            cur_name = node.input[0]
+            continue
+        if node.op_type == "Add":
+            bias_hit = False
+            next_in = ""
+            for inp_name in node.input:
+                if _slice_onnx_param_by_name(model, inp_name, idx, out_dim, numpy_helper=numpy_helper):
+                    bias_hit = True
+                    sliced_any = True
+                else:
+                    next_in = inp_name
+            if not bias_hit:
+                break
+            cur_name = next_in
+            continue
+        if node.op_type in ("MatMul", "Gemm"):
+            trans_b = False
+            if node.op_type == "Gemm":
+                for attr in node.attribute:
+                    if attr.name == "transB" and attr.i != 0:
+                        trans_b = True
+            if len(node.input) >= 2 and _slice_onnx_param_by_name(
+                model, node.input[1], idx, out_dim, numpy_helper=numpy_helper, trans_b=trans_b
+            ):
+                sliced_any = True
+            if node.op_type == "Gemm" and len(node.input) >= 3:
+                if _slice_onnx_param_by_name(model, node.input[2], idx, out_dim, numpy_helper=numpy_helper):
+                    sliced_any = True
+            break
+        break
+
+    if not sliced_any:
+        msg = f"could not locate classifier head weights tracing from output {model.graph.output[0].name!r}"
+        raise ValueError(msg)
+
     for out_info in model.graph.output:
         out_info.type.tensor_type.shape.dim[-1].dim_value = len(keep_class_ids)
     out_onnx_path.parent.mkdir(parents=True, exist_ok=True)

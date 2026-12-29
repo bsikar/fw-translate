@@ -207,14 +207,16 @@ pub fn inspectElf32(elf_bytes: []const u8) !ElfMemoryBudget {
     if (e_shoff == 0 or e_shentsize < 40 or e_shnum == 0 or e_shstrndx >= e_shnum) {
         return error.InvalidElf;
     }
-    const sh_table_end = @as(usize, e_shoff) + @as(usize, e_shnum) * @as(usize, e_shentsize);
+    const sh_table_bytes = std.math.mul(usize, @as(usize, e_shnum), @as(usize, e_shentsize)) catch return error.InvalidElf;
+    const sh_table_end = std.math.add(usize, @as(usize, e_shoff), sh_table_bytes) catch return error.InvalidElf;
     if (sh_table_end > elf_bytes.len) return error.InvalidElf;
 
     const str_sh_off = @as(usize, e_shoff) + @as(usize, e_shstrndx) * @as(usize, e_shentsize);
     const shstr_off = std.mem.readInt(u32, elf_bytes[str_sh_off + 16 ..][0..4], .little);
     const shstr_size = std.mem.readInt(u32, elf_bytes[str_sh_off + 20 ..][0..4], .little);
-    if (@as(usize, shstr_off) + @as(usize, shstr_size) > elf_bytes.len) return error.InvalidElf;
-    const shstrtab = elf_bytes[shstr_off .. shstr_off + shstr_size];
+    const shstr_end = std.math.add(usize, @as(usize, shstr_off), @as(usize, shstr_size)) catch return error.InvalidElf;
+    if (shstr_end > elf_bytes.len) return error.InvalidElf;
+    const shstrtab = elf_bytes[shstr_off..shstr_end];
 
     var budget = ElfMemoryBudget{};
     for (0..e_shnum) |idx| {
@@ -364,19 +366,36 @@ pub fn writeMarkdown(summary: BenchSummary, out: *std.Io.Writer) !void {
     }
 }
 
+fn writeJsonEscapedStr(out: *std.Io.Writer, s: []const u8) !void {
+    try out.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.writeAll("\\\""),
+            '\\' => try out.writeAll("\\\\"),
+            '\n' => try out.writeAll("\\n"),
+            '\r' => try out.writeAll("\\r"),
+            '\t' => try out.writeAll("\\t"),
+            0x20...0x21, 0x23...0x5B, 0x5D...0x7E => try out.writeByte(ch),
+            else => try out.print("\\u{x:0>4}", .{ch}),
+        }
+    }
+    try out.writeByte('"');
+}
+
 pub fn writeJsonField(summary: BenchSummary, out: *std.Io.Writer) !void {
     if (!summary.hasAny()) return;
     try out.writeAll(",\"benchmark\":{");
     var first = true;
     if (summary.emu_report) |rr| {
         first = false;
+        try out.writeAll("\"emu_report\":{\"part\":");
+        try writeJsonEscapedStr(out, rr.partName());
         try out.print(
-            "\"emu_report\":{{\"part\":\"{s}\",\"elapsed_instructions\":{d},\"elapsed_cycles\":{d}," ++
+            ",\"elapsed_instructions\":{d},\"elapsed_cycles\":{d}," ++
                 "\"bus_faults_raised\":{d},\"mram_bytes\":{d},\"sram_bytes\":{d}," ++
                 "\"sdram_high_water_bytes\":{d},\"sdram_bytes_read\":{d},\"sdram_bytes_written\":{d}," ++
                 "\"sdram_cpu_stall_cycles\":{d},\"ospi_bytes_read\":{d},\"npu_vela_jobs\":{d}}}",
             .{
-                rr.partName(),
                 rr.elapsed_instructions,
                 rr.elapsed_cycles,
                 rr.bus_faults_raised,

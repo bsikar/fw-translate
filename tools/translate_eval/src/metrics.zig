@@ -337,8 +337,10 @@ pub const BleuAccum = struct {
         self.hyp_len += hyp.len;
         self.ref_len += ref.len;
         for (1..max_n + 1) |n| {
-            if (hyp.len < n or ref.len < n) continue;
+            if (hyp.len < n) continue;
             const h_cnt = hyp.len - n + 1;
+            self.hyp_totals[n - 1] += @intCast(h_cnt);
+            if (ref.len < n) continue;
             const r_cnt = ref.len - n + 1;
             const used = try allocator.alloc(bool, r_cnt);
             defer allocator.free(used);
@@ -362,7 +364,6 @@ pub const BleuAccum = struct {
                 }
             }
             self.matches[n - 1] += hit;
-            self.hyp_totals[n - 1] += @intCast(h_cnt);
         }
     }
     pub fn score(self: BleuAccum) f64 {

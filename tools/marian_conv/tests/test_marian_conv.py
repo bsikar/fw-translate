@@ -322,3 +322,28 @@ def test_committed_goldens_are_ascii_and_zig_verified() -> None:
             )
             for step in case["steps"]:
                 _require(len(step["zig_logits_sha256"]) == _SHA256_HEX_LEN, "invalid logit sha256")
+
+
+def test_parsers_reject_truncated_protobuf_and_corrupt_marian_shapes() -> None:
+    """Malformed SentencePiece protobufs and negative/truncated Marian tensors raise ValueError."""
+    # Truncated varint & truncated length-delimited field in .spm.
+    with pytest.raises(ValueError, match="protobuf"):
+        parse_spm(b"\x80\x80")
+    with pytest.raises(ValueError, match="truncated protobuf"):
+        parse_spm(b"\x0a\x20abc")
+
+    # Negative tensor shape dimension in Marian .bin.
+    bad_shape_bin = _serialize_marian_items([("Wemb", MARIAN_TYPE_INTGEMM8, (-2, 4), b"\x00" * 12)])
+    with pytest.raises(ValueError, match="negative dimension"):
+        parse_marian_binary(bad_shape_bin)
+
+    # Truncated intgemm8 payload (missing 4-byte quantMult).
+    trunc_i8_bin = _serialize_marian_items([("Wemb", MARIAN_TYPE_INTGEMM8, (2, 4), b"\x00" * 8)])
+    with pytest.raises(ValueError, match="truncated intgemm8"):
+        parse_marian_binary(trunc_i8_bin)
+
+    # Unsupported SentencePiece model_type (WORD=3) raises ValueError.
+    piece = _pb_bytes(1, b"a") + _pb_varint((2 << 3) | 5) + struct.pack("<f", -1.0)
+    bad_spm = _pb_bytes(1, piece) + _pb_bytes(2, _pb_varint_field(3, 3))
+    with pytest.raises(ValueError, match="unsupported SentencePiece model_type"):
+        parse_spm(bad_spm)

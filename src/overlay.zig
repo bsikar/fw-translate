@@ -598,6 +598,12 @@ pub fn fitText(
         if (best_trial.breaks[best_trial.line_count - 1] < english_utf8.len) {
             best_trial.breaks[best_trial.line_count - 1] = @intCast(english_utf8.len);
         }
+        const clipped_h = computeBlockHeight(
+            best_trial.line_count,
+            smallest.line_height,
+            @intCast(style.line_gap),
+        );
+        best_trial.total_height = @intCast(@min(clipped_h, std.math.maxInt(u16)));
         best_rung = smallest;
         flags |= fit_flag_clipped;
     }
@@ -751,8 +757,8 @@ fn drawFittedLines(
             const lw: i32 = std.math.cast(i32, measureSpan(paint, rung, style.face, style.weight, trimmed).w) orelse std.math.maxInt(i32);
             const x = switch (alignment) {
                 .left => safe.x,
-                .center => safe.x + @divFloor(safe.w - lw, 2),
-                .right => safe.x + safe.w - lw,
+                .center => safe.x + @divFloor(@max(safe.w - lw, 0), 2),
+                .right => safe.x + @max(safe.w - lw, 0),
             };
             drawLineSlice(paint, rung, style.face, style.weight, x, y, trimmed, style.fg_color, style.bg_color);
         }

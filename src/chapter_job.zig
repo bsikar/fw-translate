@@ -157,7 +157,7 @@ const Workspace = struct {
     stage_ocr_bubbles: [max_page_bubbles]OcrBubble = undefined,
     stage_plans: [max_batch]glossary.SubstitutionPlan = undefined,
     slice_ptrs: [max_bubbles][]const u8 = undefined,
-    candidates: [glossary.max_entries]glossary.Candidate = undefined,
+    candidates: [glossary.max_candidates]glossary.Candidate = undefined,
 };
 
 /// Total byte size caller must supply for `work_buf`, including alignment margin.
@@ -587,6 +587,10 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
             try ws.glossary_tbl.load(ws.glossary_buf[0..tsv_len]);
             if (ws.glossary_tbl.source_lang == .unknown and ws.resolved_lang != .unknown) {
                 ws.glossary_tbl.source_lang = ws.resolved_lang;
+            } else if (ws.resolved_lang != .unknown and ws.glossary_tbl.source_lang != .unknown and
+                ws.glossary_tbl.source_lang != ws.resolved_lang)
+            {
+                return Error.ValidationFailed;
             }
             loaded_existing = true;
         }
@@ -627,6 +631,10 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
                 ws.active.sidecar_key.glossary_revision = ws.glossary_tbl.revision;
             }
         }
+    }
+
+    if (loaded_existing and ws.glossary_tbl.revision != 0) {
+        ws.active.sidecar_key.glossary_revision = ws.glossary_tbl.revision;
     }
 
     const saved_len = try ws.glossary_tbl.save(&ws.glossary_buf);
@@ -758,6 +766,7 @@ fn translateAndFitPageBubbles(
             b_ptr.font_size_px = fit.font_size_px;
             b_ptr.line_count = fit.line_count;
             b_ptr.first_line_break = first_brk;
+            b_ptr.bubble_flags = if (ws.stage_plans[k].count > 0) sidecar.bflag_glossary else 0;
         }
         offset += count;
     }
@@ -772,6 +781,7 @@ fn resetPageFitFields(ws: *Workspace, page: sidecar.PageEntry) void {
         b.font_size_px = 0;
         b.line_count = 0;
         b.first_line_break = 0;
+        b.bubble_flags = 0;
     }
 }
 

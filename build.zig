@@ -79,6 +79,7 @@ pub fn build(b: *std.Build) void {
         "tests/chapter_job.zig",
         "tests/marian.zig",
         "tests/marian_batch.zig",
+        "tests/adversarial_hardening.zig",
     };
     for (test_roots) |root_path| {
         const test_mod = b.createModule(.{

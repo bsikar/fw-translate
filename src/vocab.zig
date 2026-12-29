@@ -334,7 +334,9 @@ pub fn requiredVocabBytes(pieces: []const PieceInput) Error!usize {
     }
     const piece_bytes = try mulChecked(pieces.len, piece_record_bytes);
     const index_bytes = try mulChecked(pieces.len, sorted_index_entry_bytes);
-    return try addChecked(try addChecked(header_bytes, try addChecked(piece_bytes, index_bytes)), pool_bytes);
+    const total = try addChecked(try addChecked(header_bytes, try addChecked(piece_bytes, index_bytes)), pool_bytes);
+    if (total > std.math.maxInt(u32)) return error.InvalidSize;
+    return total;
 }
 
 /// Serialize a `TVOC` binary vocabulary container into `out_buf` with CRC-32 stamp.

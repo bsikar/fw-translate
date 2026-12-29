@@ -272,6 +272,11 @@ test "json_out escapes invalid UTF-8 safely without panicking and topKCandidates
     try runner.json_out.writeJsonEscapedString(&w, "a\xff\xc3b");
     try std.testing.expectEqualStrings("\"a\\ufffd\\ufffdb\"", w.buffered());
 
+    // Invalid lead byte immediately followed by valid UTF-8 U+FFFD must emit both U+FFFDs.
+    var w2 = std.Io.Writer.fixed(&buf);
+    try runner.json_out.writeJsonEscapedString(&w2, "\xe0\xef\xbf\xbdx");
+    try std.testing.expectEqualStrings("\"\\ufffd\\ufffdx\"", w2.buffered());
+
     const neg_inf = [_]f32{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
     const top = try runner.topKCandidates(std.testing.allocator, &neg_inf, 3);
     defer std.testing.allocator.free(top);

@@ -142,6 +142,7 @@ pub fn validateOcrBubbles(items: []const OcrBubble, text_buf: []const u8, pw: u1
     for (items) |b| {
         if (b.w == 0 or b.h == 0) return Error.ValidationFailed;
         if (@as(u32, b.x) + b.w > pw or @as(u32, b.y) + b.h > ph) return Error.ValidationFailed;
+        if (b.shape != .rounded_rect and b.corner_radius != 0) return Error.ValidationFailed;
         if (b.ocr_confidence_bps > sidecar.max_confidence_bps) return Error.ValidationFailed;
         if (items.len > 64) return Error.InvalidSize;
         if (b.reading_order >= items.len) return Error.ValidationFailed;
@@ -296,6 +297,7 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMe
         .trigger = trigger,
     };
     try validateChapterSpec(&chapter);
+    try validateStageProgress(stage, chapter.page_count, view.header.page_count, rm.pages_translated_done);
 
     if (view.header.page_count > max_pages or
         view.header.bubble_count > max_bubbles or
@@ -314,6 +316,9 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMe
 
     if (glossary_slice.len > 0) {
         const gview = try glossary.GlossaryView.open(glossary_slice);
+        if (gview.entry_count > glossary.max_entries or gview.pool_bytes > glossary.max_pool_bytes) {
+            return Error.InvalidSize;
+        }
         if (resolved_lang != .unknown and gview.source_lang != .unknown and gview.source_lang != resolved_lang) {
             return Error.ValidationFailed;
         }
@@ -356,6 +361,35 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMe
         .text_pool_bytes = view.header.text_pool_bytes,
         .glossary_len = @intCast(glossary_slice.len),
     };
+}
+
+fn validateStageProgress(
+    stage: Stage,
+    total_pages: u16,
+    pages_ocr_done: u16,
+    pages_translated_done: u16,
+) Error!void {
+    switch (stage) {
+        .detect_ocr => {
+            if (pages_translated_done != 0) return Error.ValidationFailed;
+        },
+        .lang_glossary => {
+            if (pages_ocr_done != total_pages or pages_translated_done != 0) {
+                return Error.ValidationFailed;
+            }
+        },
+        .translate_fit => {
+            if (pages_ocr_done != total_pages or pages_translated_done > total_pages) {
+                return Error.ValidationFailed;
+            }
+        },
+        .commit_sidecar => {
+            if (pages_ocr_done != total_pages or pages_translated_done != total_pages) {
+                return Error.ValidationFailed;
+            }
+        },
+        .none, .done => return Error.InvalidArg,
+    }
 }
 
 fn encodeTrailerHeader(title_id: u32, chapter_order: u32) [resume_trailer_header_bytes]u8 {

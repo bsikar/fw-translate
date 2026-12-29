@@ -338,7 +338,36 @@ def _run_pt_shape_or_pool(
         pads = list(at.get("pads", [0, 0, 0, 0]))  # type: ignore[call-overload]
         ksize = tuple(at["kernel_shape"])  # type: ignore[arg-type]
         strides = tuple(at.get("strides", [1, 1]))  # type: ignore[arg-type]
-        env[out_n] = torch_f.avg_pool2d(env[inps[0]], ksize, strides, (pads[0], pads[1]))  # type: ignore[attr-defined]
+        count_include_pad = bool(at.get("count_include_pad", 0))
+        v = env[inps[0]]
+        if pads[0] == pads[2] and pads[1] == pads[3]:
+            env[out_n] = torch_f.avg_pool2d(  # type: ignore[attr-defined]
+                v,
+                ksize,
+                strides,
+                (pads[0], pads[1]),
+                count_include_pad=count_include_pad,
+            )
+        else:
+            pad_arg = (pads[1], pads[3], pads[0], pads[2])
+            pooled = torch_f.avg_pool2d(  # type: ignore[attr-defined]
+                torch_f.pad(v, pad_arg),  # type: ignore[attr-defined]
+                ksize,
+                strides,
+                0,
+                count_include_pad=True,
+            )
+            if not count_include_pad:
+                ones = torch.ones_like(v[:, :1, :, :])  # type: ignore[attr-defined]
+                valid_frac = torch_f.avg_pool2d(  # type: ignore[attr-defined]
+                    torch_f.pad(ones, pad_arg),  # type: ignore[attr-defined]
+                    ksize,
+                    strides,
+                    0,
+                    count_include_pad=True,
+                )
+                pooled = pooled / valid_frac.clamp(min=1e-6)
+            env[out_n] = pooled
     elif op == "GlobalAveragePool":
         env[out_n] = torch.mean(env[inps[0]], dim=(2, 3), keepdim=True)  # type: ignore[attr-defined]
     elif op == "Concat":
@@ -575,8 +604,16 @@ def render_ja_vert_ccw90_rgb(
 def build_ja_char_pool(tokens: list[str]) -> list[str]:
     """Build weighted Kana + JIS Level-1 Kanji synthetic sampling pool (zero eval strings)."""
     hira = [c for c in tokens[1:] if len(c) == 1 and _HIRA_LO <= ord(c) <= _HIRA_HI]
-    kata = [c for c in tokens[1:] if len(c) == 1 and _KATA_LO <= ord(c) <= _KATA_HI]
-    kanji = [c for c in tokens[1:] if len(c) == 1 and _KANJI_LO <= ord(c) <= _KANJI_HI]
+    kata = [
+        c
+        for c in tokens[1:]
+        if len(c) == 1 and (_KATA_LO <= ord(c) <= _KATA_HI or c in "\u30fc\u30f4")
+    ]
+    kanji = [
+        c
+        for c in tokens[1:]
+        if len(c) == 1 and (_KANJI_LO <= ord(c) <= _KANJI_HI or c == "\u3005")
+    ]
     punct = [c for c in tokens[1:] if c in "\u3002\u3001\uff01\uff1f\u30fb\u300c\u300d0123456789"]
     return hira * 8 + kata * 3 + kanji + punct * 2
 
