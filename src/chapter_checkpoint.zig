@@ -1,23 +1,18 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Serialized per-page NV checkpoint (`TRJC`) encoder and strict decoder for
-//! resumable background chapter translation. Performs zero dynamic memory
-//! allocation and validates magic, version, CRC-32, bounds, UTF-8, and `TGL1`.
+//! Resumable background chapter checkpoint adapter backed directly by
+//! in-progress `TRN1` (`sidecar.flag_in_progress`) containers and plain
+//! UTF-8 TSV glossaries. Zero dynamic memory allocation and zero duplicate
+//! wire table codecs.
 
 const std = @import("std");
-const crc32 = @import("crc32.zig");
 const err_mod = @import("err.zig");
 const glossary = @import("glossary.zig");
 const sidecar = @import("sidecar.zig");
 const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
-
-pub const ckpt_magic: u32 = 0x434A5254; // Little-endian "TRJC".
-pub const ckpt_version: u16 = 1;
-pub const ckpt_header_bytes: usize = 32;
-pub const chapter_spec_bytes: usize = 68;
 
 pub const max_queue: usize = 16;
 pub const max_pages: usize = 64;
@@ -29,6 +24,8 @@ pub const max_batch: usize = 16;
 pub const default_batch: usize = 8;
 pub const default_batt_pct: u8 = 25;
 pub const max_glossary_bytes: usize = 3072;
+
+const resume_trailer_header_bytes: usize = 8; // [title_id: u32, chapter_order: u32]
 
 /// Source trigger that enqueued a chapter job.
 pub const Trigger = enum(u8) {
@@ -179,7 +176,7 @@ pub const ChapterSpec = struct {
     trigger: Trigger = .mdl_download,
 };
 
-/// Immutable view over active workspace state to persist into `TRJC`.
+/// Immutable view over active workspace state to persist into an in-progress `TRN1` container.
 pub const SerializeInput = struct {
     chapter: *const ChapterSpec,
     stage: Stage,
@@ -191,16 +188,16 @@ pub const SerializeInput = struct {
     bubbles: []const sidecar.BubbleRecord,
     line_breaks: []const u16,
     text_pool: []const u8,
-    tgl1_bytes: []const u8,
+    glossary_tsv: []const u8,
 };
 
-/// Caller-owned target slices filled atomically when restoring a `TRJC` checkpoint.
+/// Caller-owned target slices filled atomically when restoring an in-progress `TRN1` checkpoint.
 pub const RestoreTarget = struct {
     pages: []sidecar.PageEntry,
     bubbles: []sidecar.BubbleRecord,
     line_breaks: []u16,
     text_pool: []u8,
-    tgl1_bytes: []u8,
+    glossary_tsv: []u8,
 };
 
 /// Restored scalar metadata returned by `restoreCheckpoint`.
@@ -214,7 +211,7 @@ pub const RestoredMeta = struct {
     bubble_count: u16,
     line_break_count: u32,
     text_pool_bytes: u32,
-    tgl1_len: u32,
+    glossary_len: u32,
 };
 
 /// Validate a chapter descriptor for enqueueing or checkpoint loading.
@@ -224,371 +221,150 @@ pub fn validateChapterSpec(spec: *const ChapterSpec) Error!void {
 }
 
 fn validateSidecarKey(key: *const sidecar.SidecarKey) Error!void {
-    if (key.detector_model_version == 0 or key.ocr_model_version == 0 or key.nmt_model_version == 0) {
-        return Error.InvalidArg;
-    }
+    try sidecar.validateKey(key);
     if (key.glossary_revision == 0) return Error.InvalidArg;
-    if (sidecar.Language.fromRaw(key.source_lang) == null) return Error.InvalidArg;
-    if (!allZero(&key.reserved)) return Error.InvalidArg;
 }
 
-/// Encode `input` into CRC-32-protected `TRJC` wire bytes inside `out_buf`.
+fn packMetaBits(chapter: *const ChapterSpec) u8 {
+    const lang_bits: u8 = @backingInt(chapter.lang_hint) & 0x03;
+    const trig_bits: u8 = (@backingInt(chapter.trigger) & 0x03) << 2;
+    const unread_bit: u8 = @as(u8, @intFromBool(chapter.unread)) << 4;
+    return lang_bits | trig_bits | unread_bit;
+}
+
+/// Encode `input` into a CRC-32-protected in-progress `TRN1` container inside `out_buf`.
 pub fn serializeCheckpoint(input: SerializeInput, out_buf: []u8) Error!usize {
+    try validateChapterSpec(input.chapter);
     if (input.pages.len > max_pages or input.bubbles.len > max_bubbles) return Error.InvalidSize;
     if (input.line_breaks.len > max_line_breaks or input.text_pool.len > max_text_pool) return Error.InvalidSize;
-    if (input.tgl1_bytes.len > max_glossary_bytes) return Error.InvalidSize;
+    if (input.glossary_tsv.len > max_glossary_bytes) return Error.InvalidSize;
     if (input.pages.len != input.pages_ocr_done) return Error.InvalidArg;
+    if (input.stage == .none or input.stage == .done) return Error.InvalidArg;
 
-    const total = ckpt_header_bytes + chapter_spec_bytes + 8 +
-        input.pages.len * sidecar.page_bytes +
-        input.bubbles.len * sidecar.bubble_bytes +
-        input.line_breaks.len * 2 +
-        input.text_pool.len +
-        input.tgl1_bytes.len;
-    if (out_buf.len < total) return Error.InvalidSize;
-
-    const hdr = out_buf[0..ckpt_header_bytes];
-    writeU32Le(hdr[0..4], ckpt_magic);
-    writeU16Le(hdr[4..6], ckpt_version);
-    writeU16Le(hdr[6..8], 0);
-    writeU32Le(hdr[8..12], @intCast(total));
-    writeU32Le(hdr[12..16], 0);
-    hdr[16] = @backingInt(input.stage);
-    hdr[17] = @backingInt(input.resolved_lang);
-    writeU16Le(hdr[18..20], input.pages_ocr_done);
-    writeU16Le(hdr[20..22], input.pages_translated_done);
-    writeU16Le(hdr[22..24], @intCast(input.bubbles.len));
-    writeU32Le(hdr[24..28], @intCast(input.line_breaks.len));
-    writeU32Le(hdr[28..32], @intCast(input.text_pool.len));
-
-    var cursor: usize = ckpt_header_bytes;
-    encodeChapterSpec(out_buf[cursor..][0..chapter_spec_bytes], input.chapter);
-    cursor += chapter_spec_bytes;
-    writeU32Le(out_buf[cursor..][0..4], input.checkpoint_seq);
-    cursor += 4;
-    writeU32Le(out_buf[cursor..][0..4], @intCast(input.tgl1_bytes.len));
-    cursor += 4;
-
-    for (input.pages) |p| {
-        encodePageEntry(out_buf[cursor..][0..sidecar.page_bytes], p);
-        cursor += sidecar.page_bytes;
-    }
-    for (input.bubbles) |b| {
-        encodeBubbleRecord(out_buf[cursor..][0..sidecar.bubble_bytes], b);
-        cursor += sidecar.bubble_bytes;
-    }
-    for (input.line_breaks) |lb| {
-        writeU16Le(out_buf[cursor..][0..2], lb);
-        cursor += 2;
-    }
-    if (input.text_pool.len > 0) {
-        @memcpy(out_buf[cursor..][0..input.text_pool.len], input.text_pool);
-        cursor += input.text_pool.len;
-    }
-    if (input.tgl1_bytes.len > 0) {
-        @memcpy(out_buf[cursor..][0..input.tgl1_bytes.len], input.tgl1_bytes);
-        cursor += input.tgl1_bytes.len;
+    var key = input.chapter.sidecar_key;
+    if (input.resolved_lang != .unknown) {
+        key.source_lang = @backingInt(input.resolved_lang);
     }
 
-    const crc = crc32.crc32WithZeroWindow(out_buf[0..total], 12, 4);
-    writeU32Le(out_buf[12..16], crc);
-    return total;
+    const trailer_hdr = encodeTrailerHeader(input.chapter.title_id, input.chapter.chapter_order);
+    return sidecar.writeInProgressSidecarParts(
+        &key,
+        .{
+            .total_page_count = input.chapter.page_count,
+            .pages_translated_done = input.pages_translated_done,
+            .stage = @backingInt(input.stage),
+            .meta_bits = packMetaBits(input.chapter),
+            .checkpoint_seq = input.checkpoint_seq,
+        },
+        input.pages,
+        input.bubbles,
+        input.line_breaks,
+        input.text_pool,
+        &trailer_hdr,
+        input.glossary_tsv,
+        out_buf,
+    );
 }
 
-/// Validate a `TRJC` checkpoint blob strictly before populating `dst` atomically.
+/// Validate an in-progress `TRN1` checkpoint blob strictly before populating `dst` atomically.
 pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMeta {
-    const min_bytes = ckpt_header_bytes + chapter_spec_bytes + 8;
-    if (bytes.len < min_bytes) return Error.InvalidSize;
-    if (readU32Le(bytes[0..4]) != ckpt_magic) return Error.InvalidArg;
-    if (readU16Le(bytes[4..6]) != ckpt_version or readU16Le(bytes[6..8]) != 0) return Error.NotSupported;
+    const view = try sidecar.SidecarView.open(bytes);
+    if (!view.isInProgress()) return Error.InvalidArg;
 
-    const total = readU32Le(bytes[8..12]);
-    if (@as(u64, total) != @as(u64, bytes.len)) return Error.InvalidSize;
-    if (crc32.crc32WithZeroWindow(bytes, 12, 4) != readU32Le(bytes[12..16])) return Error.CrcMismatch;
-
-    const stage = Stage.fromRaw(bytes[16]) orelse return Error.InvalidArg;
+    const rm = view.header.resume_meta;
+    const stage = Stage.fromRaw(rm.stage) orelse return Error.InvalidArg;
     if (stage == .none or stage == .done) return Error.InvalidArg;
-    const resolved_lang = sidecar.Language.fromRaw(bytes[17]) orelse return Error.InvalidArg;
-    const pages_ocr_done = readU16Le(bytes[18..20]);
-    const pages_tr_done = readU16Le(bytes[20..22]);
-    const bubble_count = readU16Le(bytes[22..24]);
-    const break_count = readU32Le(bytes[24..28]);
-    const pool_bytes = readU32Le(bytes[28..32]);
 
-    const chapter = try decodeChapterSpec(bytes[ckpt_header_bytes..][0..chapter_spec_bytes]);
+    const resolved_lang = sidecar.Language.fromRaw(view.header.key.source_lang) orelse return Error.InvalidArg;
+    const lang_hint = sidecar.Language.fromRaw(rm.meta_bits & 0x03) orelse return Error.InvalidArg;
+    const trigger = Trigger.fromRaw((rm.meta_bits >> 2) & 0x03) orelse return Error.InvalidArg;
+    const unread = ((rm.meta_bits >> 4) & 0x01) != 0;
+
+    const trailer = view.resumeTrailer();
+    if (trailer.len < resume_trailer_header_bytes) return Error.InvalidSize;
+    const title_id = readU32Le(trailer[0..4]);
+    const chapter_order = readU32Le(trailer[4..8]);
+    const glossary_slice = trailer[resume_trailer_header_bytes..];
+
+    const chapter = ChapterSpec{
+        .sidecar_key = view.header.key,
+        .title_id = title_id,
+        .chapter_order = chapter_order,
+        .page_count = rm.total_page_count,
+        .lang_hint = lang_hint,
+        .unread = unread,
+        .trigger = trigger,
+    };
     try validateChapterSpec(&chapter);
 
-    var cursor: usize = ckpt_header_bytes + chapter_spec_bytes;
-    const seq = readU32Le(bytes[cursor..][0..4]);
-    cursor += 4;
-    const tgl_len = readU32Le(bytes[cursor..][0..4]);
-    cursor += 4;
-
-    if (seq == 0) return Error.InvalidArg;
-    if (pages_ocr_done > chapter.page_count or pages_tr_done > pages_ocr_done) return Error.ValidationFailed;
-    if (bubble_count > max_bubbles or break_count > max_line_breaks or pool_bytes > max_text_pool) {
-        return Error.InvalidSize;
-    }
-    if (tgl_len > max_glossary_bytes) return Error.InvalidSize;
-
-    const need_u64: u64 = @as(u64, cursor) +
-        @as(u64, pages_ocr_done) * sidecar.page_bytes +
-        @as(u64, bubble_count) * sidecar.bubble_bytes +
-        @as(u64, break_count) * 2 +
-        @as(u64, pool_bytes) +
-        @as(u64, tgl_len);
-    if (need_u64 != @as(u64, total)) return Error.InvalidSize;
-
-    const pages_off = cursor;
-    cursor += @as(usize, pages_ocr_done) * sidecar.page_bytes;
-    const bubbles_off = cursor;
-    cursor += @as(usize, bubble_count) * sidecar.bubble_bytes;
-    const breaks_off = cursor;
-    cursor += @as(usize, break_count) * 2;
-    const pool_off = cursor;
-    cursor += @as(usize, pool_bytes);
-    const tgl_off = cursor;
-
-    const pool_slice = bytes[pool_off..][0..@intCast(pool_bytes)];
-    const tgl_slice = bytes[tgl_off..][0..@intCast(tgl_len)];
-    if (tgl_len > 0) {
-        const view = try glossary.TglView.open(tgl_slice);
-        if (resolved_lang != .unknown and view.source_lang != .unknown and view.source_lang != resolved_lang) {
-            return Error.ValidationFailed;
-        }
-    }
-
-    try validateWireTables(
-        bytes[pages_off..][0 .. @as(usize, pages_ocr_done) * sidecar.page_bytes],
-        bytes[bubbles_off..][0 .. @as(usize, bubble_count) * sidecar.bubble_bytes],
-        bytes[breaks_off..][0 .. @as(usize, break_count) * 2],
-        pool_slice,
-        pages_ocr_done,
-        pages_tr_done,
-        bubble_count,
-        break_count,
-    );
-
-    if (dst.pages.len < pages_ocr_done or dst.bubbles.len < bubble_count or
-        dst.line_breaks.len < break_count or dst.text_pool.len < pool_bytes or
-        dst.tgl1_bytes.len < tgl_len)
+    if (view.header.page_count > max_pages or
+        view.header.bubble_count > max_bubbles or
+        view.header.line_break_count > max_line_breaks or
+        view.header.text_pool_bytes > max_text_pool or
+        glossary_slice.len > max_glossary_bytes)
     {
         return Error.InvalidSize;
     }
 
-    var pi: usize = 0;
-    while (pi < pages_ocr_done) : (pi += 1) {
-        dst.pages[pi] = decodePageEntry(bytes[pages_off + pi * sidecar.page_bytes ..][0..sidecar.page_bytes]);
+    var check_pi: u16 = 0;
+    while (check_pi < view.header.page_count) : (check_pi += 1) {
+        const p = view.pageAt(check_pi) catch unreachable;
+        if (p.bubble_count > max_page_bubbles) return Error.InvalidSize;
     }
-    var bi: usize = 0;
-    while (bi < bubble_count) : (bi += 1) {
-        dst.bubbles[bi] = decodeBubbleRecord(bytes[bubbles_off + bi * sidecar.bubble_bytes ..][0..sidecar.bubble_bytes]);
+
+    if (glossary_slice.len > 0) {
+        const gview = try glossary.GlossaryView.open(glossary_slice);
+        if (resolved_lang != .unknown and gview.source_lang != .unknown and gview.source_lang != resolved_lang) {
+            return Error.ValidationFailed;
+        }
     }
-    var li: usize = 0;
-    while (li < break_count) : (li += 1) {
-        dst.line_breaks[li] = readU16Le(bytes[breaks_off + li * 2 ..][0..2]);
+
+    if (dst.pages.len < view.header.page_count or
+        dst.bubbles.len < view.header.bubble_count or
+        dst.line_breaks.len < view.header.line_break_count or
+        dst.text_pool.len < view.header.text_pool_bytes or
+        dst.glossary_tsv.len < glossary_slice.len)
+    {
+        return Error.InvalidSize;
     }
-    if (pool_bytes > 0) @memcpy(dst.text_pool[0..@intCast(pool_bytes)], pool_slice);
-    if (tgl_len > 0) @memcpy(dst.tgl1_bytes[0..@intCast(tgl_len)], tgl_slice);
+
+    var pi: u16 = 0;
+    while (pi < view.header.page_count) : (pi += 1) {
+        dst.pages[pi] = view.pageAt(pi) catch unreachable;
+    }
+    var bi: u32 = 0;
+    while (bi < view.header.bubble_count) : (bi += 1) {
+        dst.bubbles[bi] = view.bubbleAt(bi) catch unreachable;
+    }
+    var li: u32 = 0;
+    while (li < view.header.line_break_count) : (li += 1) {
+        dst.line_breaks[li] = view.lineBreakAt(li) catch unreachable;
+    }
+    const pool = view.textPool();
+    if (pool.len > 0) @memcpy(dst.text_pool[0..pool.len], pool);
+    if (glossary_slice.len > 0) @memcpy(dst.glossary_tsv[0..glossary_slice.len], glossary_slice);
 
     return .{
         .chapter = chapter,
         .stage = stage,
         .resolved_lang = resolved_lang,
-        .checkpoint_seq = seq,
-        .pages_ocr_done = pages_ocr_done,
-        .pages_translated_done = pages_tr_done,
-        .bubble_count = bubble_count,
-        .line_break_count = break_count,
-        .text_pool_bytes = pool_bytes,
-        .tgl1_len = tgl_len,
+        .checkpoint_seq = rm.checkpoint_seq,
+        .pages_ocr_done = view.header.page_count,
+        .pages_translated_done = rm.pages_translated_done,
+        .bubble_count = @intCast(view.header.bubble_count),
+        .line_break_count = view.header.line_break_count,
+        .text_pool_bytes = view.header.text_pool_bytes,
+        .glossary_len = @intCast(glossary_slice.len),
     };
 }
 
-fn validateWireTables(
-    pages_wire: []const u8,
-    bubbles_wire: []const u8,
-    breaks_wire: []const u8,
-    pool: []const u8,
-    page_count: u16,
-    pages_tr_done: u16,
-    bubble_count: u16,
-    break_count: u32,
-) Error!void {
-    var expected_first: u32 = 0;
-    var expected_lb: u32 = 0;
-    var pi: u16 = 0;
-    while (pi < page_count) : (pi += 1) {
-        const p = decodePageEntry(pages_wire[@as(usize, pi) * sidecar.page_bytes ..][0..sidecar.page_bytes]);
-        if (p.page_index != pi or p.page_width == 0 or p.page_height == 0) return Error.ValidationFailed;
-        if (p.bubble_count > max_page_bubbles) return Error.InvalidSize;
-        if (p.first_bubble != expected_first) return Error.ValidationFailed;
-        const page_end: u64 = @as(u64, p.first_bubble) + @as(u64, p.bubble_count);
-        if (page_end > bubble_count) return Error.ValidationFailed;
-
-        const is_translated = pi < pages_tr_done;
-        var seen_orders: u64 = 0;
-        var k: u16 = 0;
-        while (k < p.bubble_count) : (k += 1) {
-            const bi: usize = @intCast(p.first_bubble + k);
-            const b = decodeBubbleRecord(bubbles_wire[bi * sidecar.bubble_bytes ..][0..sidecar.bubble_bytes]);
-            if (b.w == 0 or b.h == 0) return Error.ValidationFailed;
-            if (@as(u32, b.x) + b.w > p.page_width or @as(u32, b.y) + b.h > p.page_height) return Error.ValidationFailed;
-            if (sidecar.Shape.fromRaw(b.shape) == null) return Error.ValidationFailed;
-            if (sidecar.TextOrientation.fromRaw(b.text_orientation) == null) return Error.ValidationFailed;
-            if (b.reading_order >= p.bubble_count) return Error.ValidationFailed;
-            const order_bit: u64 = @as(u64, 1) << @intCast(b.reading_order);
-            if ((seen_orders & order_bit) != 0) return Error.ValidationFailed;
-            seen_orders |= order_bit;
-            if (b.ocr_confidence_bps > sidecar.max_confidence_bps) return Error.ValidationFailed;
-            if (!allZero(&b.reserved)) return Error.ValidationFailed;
-            try validatePoolUtf8(pool, b.source_text_off, b.source_text_len);
-
-            if (is_translated) {
-                if (b.first_line_break != expected_lb) return Error.ValidationFailed;
-                if (@as(u64, b.first_line_break) + b.line_count > break_count) return Error.ValidationFailed;
-                try validatePoolUtf8(pool, b.english_text_off, b.english_text_len);
-                if (b.english_text_len > 0) {
-                    if (b.font_size_px == 0 or b.line_count == 0) return Error.ValidationFailed;
-                    const eng = pool[@intCast(b.english_text_off)..][0..@intCast(b.english_text_len)];
-                    try validateBreakSlice(breaks_wire, b.first_line_break, b.line_count, eng);
-                } else if (b.line_count != 0) {
-                    return Error.ValidationFailed;
-                }
-                expected_lb += b.line_count;
-            } else if (b.line_count != 0 or b.english_text_len != 0 or b.font_size_px != 0) {
-                return Error.ValidationFailed;
-            }
-        }
-        expected_first = @intCast(page_end);
-    }
-    if (expected_first != bubble_count or expected_lb != break_count) return Error.ValidationFailed;
-}
-
-fn validateBreakSlice(breaks_wire: []const u8, first: u32, count: u16, eng: []const u8) Error!void {
-    var prev: u16 = 0;
-    var i: u16 = 0;
-    while (i < count) : (i += 1) {
-        const off = (@as(usize, first) + i) * 2;
-        const brk = readU16Le(breaks_wire[off..][0..2]);
-        if (brk <= prev or brk > eng.len) return Error.ValidationFailed;
-        if (brk < eng.len and (eng[brk] & 0xC0) == 0x80) return Error.ValidationFailed;
-        prev = brk;
-    }
-    if (prev != eng.len) return Error.ValidationFailed;
-}
-
-fn validatePoolUtf8(pool: []const u8, off: u32, len: u32) Error!void {
-    const end: u64 = @as(u64, off) + @as(u64, len);
-    if (end > pool.len) return Error.ValidationFailed;
-    if (!std.unicode.utf8ValidateSlice(pool[@intCast(off)..][0..@intCast(len)])) return Error.ValidationFailed;
-}
-
-fn encodeChapterSpec(dst: *[chapter_spec_bytes]u8, s: *const ChapterSpec) void {
-    @memcpy(dst[0..32], &s.sidecar_key.chapter_hash);
-    writeU32Le(dst[32..36], s.sidecar_key.detector_model_version);
-    writeU32Le(dst[36..40], s.sidecar_key.ocr_model_version);
-    writeU32Le(dst[40..44], s.sidecar_key.nmt_model_version);
-    writeU32Le(dst[44..48], s.sidecar_key.glossary_revision);
-    dst[48] = s.sidecar_key.source_lang;
-    dst[49..52].* = s.sidecar_key.reserved;
-    writeU32Le(dst[52..56], s.title_id);
-    writeU32Le(dst[56..60], s.chapter_order);
-    writeU16Le(dst[60..62], s.page_count);
-    dst[62] = @backingInt(s.lang_hint);
-    dst[63] = @intFromBool(s.unread);
-    dst[64] = @backingInt(s.trigger);
-    dst[65..68].* = .{ 0, 0, 0 };
-}
-
-fn decodeChapterSpec(src: *const [chapter_spec_bytes]u8) Error!ChapterSpec {
-    if (!allZero(src[65..68])) return Error.InvalidArg;
-    if (src[63] > 1) return Error.InvalidArg;
-    const lang_hint = sidecar.Language.fromRaw(src[62]) orelse return Error.InvalidArg;
-    const trigger = Trigger.fromRaw(src[64]) orelse return Error.InvalidArg;
-    return .{
-        .sidecar_key = .{
-            .chapter_hash = src[0..32].*,
-            .detector_model_version = readU32Le(src[32..36]),
-            .ocr_model_version = readU32Le(src[36..40]),
-            .nmt_model_version = readU32Le(src[40..44]),
-            .glossary_revision = readU32Le(src[44..48]),
-            .source_lang = src[48],
-            .reserved = src[49..52].*,
-        },
-        .title_id = readU32Le(src[52..56]),
-        .chapter_order = readU32Le(src[56..60]),
-        .page_count = readU16Le(src[60..62]),
-        .lang_hint = lang_hint,
-        .unread = src[63] != 0,
-        .trigger = trigger,
-    };
-}
-
-fn encodePageEntry(dst: *[sidecar.page_bytes]u8, p: sidecar.PageEntry) void {
-    writeU16Le(dst[0..2], p.page_index);
-    writeU16Le(dst[2..4], p.page_width);
-    writeU16Le(dst[4..6], p.page_height);
-    writeU16Le(dst[6..8], p.bubble_count);
-    writeU32Le(dst[8..12], p.first_bubble);
-}
-
-fn decodePageEntry(src: *const [sidecar.page_bytes]u8) sidecar.PageEntry {
-    return .{
-        .page_index = readU16Le(src[0..2]),
-        .page_width = readU16Le(src[2..4]),
-        .page_height = readU16Le(src[4..6]),
-        .bubble_count = readU16Le(src[6..8]),
-        .first_bubble = readU32Le(src[8..12]),
-    };
-}
-
-fn encodeBubbleRecord(dst: *[sidecar.bubble_bytes]u8, b: sidecar.BubbleRecord) void {
-    writeU16Le(dst[0..2], b.x);
-    writeU16Le(dst[2..4], b.y);
-    writeU16Le(dst[4..6], b.w);
-    writeU16Le(dst[6..8], b.h);
-    dst[8] = b.shape;
-    dst[9] = b.text_orientation;
-    writeU16Le(dst[10..12], b.corner_radius);
-    writeU16Le(dst[12..14], b.reading_order);
-    writeU16Le(dst[14..16], b.ocr_confidence_bps);
-    writeU16Le(dst[16..18], b.font_size_px);
-    writeU16Le(dst[18..20], b.line_count);
-    writeU32Le(dst[20..24], b.first_line_break);
-    writeU32Le(dst[24..28], b.source_text_off);
-    writeU32Le(dst[28..32], b.source_text_len);
-    writeU32Le(dst[32..36], b.english_text_off);
-    writeU32Le(dst[36..40], b.english_text_len);
-    dst[40] = b.bubble_flags;
-    dst[41..44].* = b.reserved;
-}
-
-fn decodeBubbleRecord(src: *const [sidecar.bubble_bytes]u8) sidecar.BubbleRecord {
-    return .{
-        .x = readU16Le(src[0..2]),
-        .y = readU16Le(src[2..4]),
-        .w = readU16Le(src[4..6]),
-        .h = readU16Le(src[6..8]),
-        .shape = src[8],
-        .text_orientation = src[9],
-        .corner_radius = readU16Le(src[10..12]),
-        .reading_order = readU16Le(src[12..14]),
-        .ocr_confidence_bps = readU16Le(src[14..16]),
-        .font_size_px = readU16Le(src[16..18]),
-        .line_count = readU16Le(src[18..20]),
-        .first_line_break = readU32Le(src[20..24]),
-        .source_text_off = readU32Le(src[24..28]),
-        .source_text_len = readU32Le(src[28..32]),
-        .english_text_off = readU32Le(src[32..36]),
-        .english_text_len = readU32Le(src[36..40]),
-        .bubble_flags = src[40],
-        .reserved = src[41..44].*,
-    };
+fn encodeTrailerHeader(title_id: u32, chapter_order: u32) [resume_trailer_header_bytes]u8 {
+    var out: [resume_trailer_header_bytes]u8 = undefined;
+    writeU32Le(out[0..4], title_id);
+    writeU32Le(out[4..8], chapter_order);
+    return out;
 }
 
 pub const allZero = util.allZero;
-const writeU16Le = util.writeU16Le;
 const writeU32Le = util.writeU32Le;
-const readU16Le = util.readU16Le;
 const readU32Le = util.readU32Le;

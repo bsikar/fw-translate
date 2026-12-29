@@ -47,6 +47,7 @@ from tchr_format import (  # noqa: E402
     build_keep_set,
     build_pruned_vocab,
     decode_tchr,
+    embed_tchr_in_npub,
     encode_tchr,
 )
 
@@ -551,6 +552,19 @@ def _build_one_model(
         raise RuntimeError(msg)
 
     blob_bytes, distill_rep = vela_gen.distill_blob(vela_tflite)
+    if spec.kind == "recognizer":
+        tchr_bytes = (gen_dir / tchr_rel).read_bytes()
+        blob_bytes = embed_tchr_in_npub(blob_bytes, tchr_bytes)
+        regions_list = list(distill_rep["regions"])  # type: ignore[arg-type]
+        regions_list.append(
+            {
+                "slot": len(regions_list),
+                "name": "tchr_charset",
+                "role": "other",
+                "baked": len(tchr_bytes),
+            }
+        )
+        distill_rep["regions"] = regions_list
     npub_path = build_dir / f"fw_translate_{spec.name}.npub"
     npub_path.write_bytes(blob_bytes)
 

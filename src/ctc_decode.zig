@@ -25,6 +25,18 @@ pub const default_low_conf_bps: u16 = 7_500;
 pub const flag_skip_unk: u8 = 0x01;
 pub const flag_valid_mask: u8 = 0x01;
 
+// `NPU1` (`.npub`) wire constants matching `ra8-firmware/libs/core/fw_npu/src/vela.zig`.
+pub const npub_magic: u32 = 0x3155_504E; // Little-endian "NPU1".
+pub const npub_version: u32 = 1;
+pub const npub_header_bytes: usize = 32;
+pub const npub_region_desc_bytes: usize = 16;
+pub const npub_max_regions: usize = 8;
+pub const npub_role_other: u32 = 4;
+pub const npub_rflag_baked: u32 = 0x1;
+pub const npub_rflag_alias: u32 = 0x2;
+const fnv1a_offset: u32 = 0x811C_9DC5;
+const fnv1a_prime: u32 = 0x0100_0193;
+
 /// Numeric interpretation of CTC model outputs per frame.
 pub const ScoreMode = enum(u8) {
     logits = 0,
@@ -167,6 +179,64 @@ pub const CharsetView = struct {
         };
     }
 
+    /// Extract and validate an embedded `TCHR` charset stored as a `BAKED` `role=other`
+    /// region inside an `NPU1` (`.npub`) OCR recognizer container.
+    pub fn openFromNpub(npub_bytes: []const u8) Error!CharsetView {
+        if (npub_bytes.len < npub_header_bytes) return Error.InvalidSize;
+        if (readU32(npub_bytes, 0) != npub_magic) return Error.ValidationFailed;
+        if (readU32(npub_bytes, 4) != npub_version) return Error.NotSupported;
+
+        const total_bytes: usize = @intCast(readU32(npub_bytes, 8));
+        const region_count: usize = @intCast(readU32(npub_bytes, 12));
+        const cmd_off: usize = @intCast(readU32(npub_bytes, 16));
+        const cmd_len: usize = @intCast(readU32(npub_bytes, 20));
+        const expected_fnv = readU32(npub_bytes, 28);
+
+        if (total_bytes < npub_header_bytes or total_bytes > npub_bytes.len) return Error.InvalidSize;
+        if (region_count > npub_max_regions) return Error.ValidationFailed;
+        if (fnv1a32(npub_bytes[npub_header_bytes..total_bytes]) != expected_fnv) {
+            return Error.CrcMismatch;
+        }
+
+        const table_end = npub_header_bytes + region_count * npub_region_desc_bytes;
+        if (table_end > total_bytes) return Error.InvalidSize;
+        if ((cmd_len & 3) != 0) return Error.ValidationFailed;
+        const cmd_end = try checkedAdd(cmd_off, cmd_len);
+        if (cmd_off < table_end or cmd_len == 0 or cmd_end > total_bytes) {
+            return Error.ValidationFailed;
+        }
+
+        var found_slice: ?[]const u8 = null;
+        var i: usize = 0;
+        while (i < region_count) : (i += 1) {
+            const desc_off = npub_header_bytes + i * npub_region_desc_bytes;
+            const role = readU32(npub_bytes, desc_off + 0);
+            const flags = readU32(npub_bytes, desc_off + 4);
+            const size_bytes: usize = @intCast(readU32(npub_bytes, desc_off + 8));
+            const data_off: usize = @intCast(readU32(npub_bytes, desc_off + 12));
+
+            if ((flags & ~(npub_rflag_baked | npub_rflag_alias)) != 0) return Error.ValidationFailed;
+            if ((flags & npub_rflag_baked) != 0 and (flags & npub_rflag_alias) != 0) {
+                return Error.ValidationFailed;
+            }
+            if ((flags & npub_rflag_baked) != 0) {
+                const end = try checkedAdd(data_off, size_bytes);
+                if (data_off < table_end or end > total_bytes) return Error.InvalidSize;
+                if (role == npub_role_other and size_bytes >= header_bytes and
+                    readU32(npub_bytes, data_off) == magic)
+                {
+                    if (found_slice != null) return Error.ValidationFailed;
+                    found_slice = npub_bytes[data_off..end];
+                }
+            } else if ((flags & npub_rflag_alias) != 0) {
+                if (data_off >= i) return Error.ValidationFailed;
+            }
+        }
+
+        const tchr_slice = found_slice orelse return Error.NotFound;
+        return CharsetView.open(tchr_slice);
+    }
+
     /// Return the borrowed UTF-8 glyph slice for `class_index`.
     pub fn glyphAt(self: CharsetView, class_index: u32) Error![]const u8 {
         if (class_index >= self.header.class_count) return Error.OutOfRange;
@@ -234,6 +304,96 @@ pub fn writeCharset(
     const sum = crc32.crc32(out[0..total]);
     writeU32(out, 12, sum);
     return total;
+}
+
+/// Embed a validated `TCHR` charset blob as a trailing `BAKED` `role=other` region
+/// inside an `NPU1` (`.npub`) container, shifting existing baked/cmd offsets cleanly
+/// and recomputing the `NPU1` FNV-1a checksum.
+pub fn embedCharsetInNpub(npub_bytes: []const u8, tchr_bytes: []const u8, out: []u8) Error!usize {
+    _ = try CharsetView.open(tchr_bytes);
+    if (npub_bytes.len < npub_header_bytes) return Error.InvalidSize;
+    if (readU32(npub_bytes, 0) != npub_magic) return Error.ValidationFailed;
+    if (readU32(npub_bytes, 4) != npub_version) return Error.NotSupported;
+
+    const old_total: usize = @intCast(readU32(npub_bytes, 8));
+    const old_regions: usize = @intCast(readU32(npub_bytes, 12));
+    const old_cmd_off: usize = @intCast(readU32(npub_bytes, 16));
+    const cmd_len: usize = @intCast(readU32(npub_bytes, 20));
+    const accel_macs = readU32(npub_bytes, 24);
+    const old_fnv = readU32(npub_bytes, 28);
+
+    if (old_total < npub_header_bytes or old_total > npub_bytes.len) return Error.InvalidSize;
+    if (old_regions >= npub_max_regions) return Error.InvalidSize;
+    if (fnv1a32(npub_bytes[npub_header_bytes..old_total]) != old_fnv) return Error.CrcMismatch;
+
+    const old_table_end = npub_header_bytes + old_regions * npub_region_desc_bytes;
+    if (old_table_end > old_total) return Error.InvalidSize;
+    const old_cmd_end = try checkedAdd(old_cmd_off, cmd_len);
+    if (old_cmd_off < old_table_end or cmd_len == 0 or old_cmd_end > old_total) {
+        return Error.ValidationFailed;
+    }
+
+    const shift = npub_region_desc_bytes;
+    const payload_len = old_total - old_table_end;
+    const new_table_end = old_table_end + shift;
+    const shifted_end = try checkedAdd(new_table_end, payload_len);
+    const aligned_tchr_off = util.alignUp4(shifted_end);
+    const new_total = try checkedAdd(aligned_tchr_off, tchr_bytes.len);
+    if (new_total > std.math.maxInt(u32) or out.len < new_total) return Error.InvalidSize;
+
+    // Copy and shift existing region descriptors.
+    var i: usize = 0;
+    while (i < old_regions) : (i += 1) {
+        const desc_off = npub_header_bytes + i * npub_region_desc_bytes;
+        const role = readU32(npub_bytes, desc_off + 0);
+        const flags = readU32(npub_bytes, desc_off + 4);
+        const size_bytes = readU32(npub_bytes, desc_off + 8);
+        const data_off = readU32(npub_bytes, desc_off + 12);
+        const new_off: u32 = if ((flags & npub_rflag_baked) != 0)
+            data_off + @as(u32, @intCast(shift))
+        else
+            data_off;
+        writeU32(out, desc_off + 0, role);
+        writeU32(out, desc_off + 4, flags);
+        writeU32(out, desc_off + 8, size_bytes);
+        writeU32(out, desc_off + 12, new_off);
+    }
+
+    // Append new BAKED role=other descriptor for the embedded TCHR payload.
+    const tchr_desc_off = npub_header_bytes + old_regions * npub_region_desc_bytes;
+    writeU32(out, tchr_desc_off + 0, npub_role_other);
+    writeU32(out, tchr_desc_off + 4, npub_rflag_baked);
+    writeU32(out, tchr_desc_off + 8, @intCast(tchr_bytes.len));
+    writeU32(out, tchr_desc_off + 12, @intCast(aligned_tchr_off));
+
+    // Copy original payload bytes, zero alignment gap, append TCHR bytes.
+    if (payload_len > 0) {
+        @memcpy(out[new_table_end..shifted_end], npub_bytes[old_table_end..old_total]);
+    }
+    if (aligned_tchr_off > shifted_end) {
+        @memset(out[shifted_end..aligned_tchr_off], 0);
+    }
+    @memcpy(out[aligned_tchr_off..new_total], tchr_bytes);
+
+    // Stamp updated NPU1 header and FNV-1a checksum over [32..new_total).
+    const digest = fnv1a32(out[npub_header_bytes..new_total]);
+    writeU32(out, 0, npub_magic);
+    writeU32(out, 4, npub_version);
+    writeU32(out, 8, @intCast(new_total));
+    writeU32(out, 12, @intCast(old_regions + 1));
+    writeU32(out, 16, @intCast(old_cmd_off + shift));
+    writeU32(out, 20, @intCast(cmd_len));
+    writeU32(out, 24, accel_macs);
+    writeU32(out, 28, digest);
+    return new_total;
+}
+
+fn fnv1a32(data: []const u8) u32 {
+    var digest: u32 = fnv1a_offset;
+    for (data) |b| {
+        digest = (digest ^ @as(u32, b)) *% fnv1a_prime;
+    }
+    return digest;
 }
 
 /// Greedy-decode quantized `int8` `[T, C]` CTC recognizer output to UTF-8.

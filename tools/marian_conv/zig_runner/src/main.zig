@@ -12,7 +12,7 @@ const max_tvoc_bytes: usize = 16 * 1024 * 1024;
 const max_json_bytes: usize = 4 * 1024 * 1024;
 
 pub const usage_line =
-    "usage: marian_zig_runner --tvoc PATH [--tmnt PATH | --tok-only] " ++
+    "usage: marian_zig_runner [--tmnt PATH] [--tvoc PATH] [--tok-only] " ++
     "[--input-json PATH | --text UTF8] [--max-tgt N] [--top-k N] " ++
     "[--verify-payload] [--batch]";
 
@@ -127,16 +127,19 @@ fn executeRun(
     opts: Options,
     out: *std.Io.Writer,
 ) !u8 {
-    const tvoc_path = opts.tvoc_path orelse return error.MissingTvocPath;
-    const tvoc_bytes = try dir.readFileAlloc(io, tvoc_path, allocator, .limited(max_tvoc_bytes));
-    defer allocator.free(tvoc_bytes);
-
     var inputs = LoadedInputs{ .spec = .{ .sentences = &.{} } };
     try loadInputs(allocator, io, dir, opts, &inputs);
     defer inputs.deinit(allocator);
 
+    const tvoc_bytes: ?[]u8 = if (opts.tvoc_path) |tp|
+        try dir.readFileAlloc(io, tp, allocator, .limited(max_tvoc_bytes))
+    else
+        null;
+    defer if (tvoc_bytes) |tb| allocator.free(tb);
+
     if (opts.tok_only) {
-        var report = try runner.evaluateTokenizerOnly(allocator, tvoc_bytes, inputs.spec.sentences);
+        const tb = tvoc_bytes orelse return error.MissingTvocPath;
+        var report = try runner.evaluateTokenizerOnly(allocator, tb, inputs.spec.sentences);
         defer report.deinit();
         try json_out.writeReport(out, report);
         return 0;

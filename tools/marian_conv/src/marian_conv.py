@@ -89,8 +89,9 @@ def convert_pair_from_dir(
     *,
     max_seq: int = DEFAULT_MAX_SEQ,
     allow_unpinned: bool = False,
+    emit_standalone_sidecars: bool = False,
 ) -> dict[str, object]:
-    """Convert raw Bergamot inputs in `input_dir` into `TMNT`, `TVOC`, and `TSLT`."""
+    """Convert raw Bergamot inputs in `input_dir` into a unified `TMNT` (with embedded `TVOC` + `TSLT`)."""
     spec = get_pair_spec(pair)
     model_path = input_dir / spec.model.filename
     vocab_path = input_dir / spec.vocab.filename
@@ -112,14 +113,23 @@ def convert_pair_from_dir(
         vocab,
         nmt_model_id=spec.nmt_model_id,
         max_seq=max_seq,
+        vocab_blob=tvoc_bytes,
         shortlist_blob=tslt_bytes,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tag = spec.pair_tag
-    (out_dir / f"{tag}.tvoc").write_bytes(tvoc_bytes)
-    (out_dir / f"{tag}.tslt").write_bytes(tslt_bytes)
     (out_dir / f"{tag}.tmnt").write_bytes(tmnt_bytes)
+
+    output_bytes: dict[str, int] = {f"{tag}.tmnt": len(tmnt_bytes)}
+    output_sha256: dict[str, str] = {f"{tag}.tmnt": hashlib.sha256(tmnt_bytes).hexdigest()}
+    if emit_standalone_sidecars:
+        (out_dir / f"{tag}.tvoc").write_bytes(tvoc_bytes)
+        (out_dir / f"{tag}.tslt").write_bytes(tslt_bytes)
+        output_bytes[f"{tag}.tvoc"] = len(tvoc_bytes)
+        output_bytes[f"{tag}.tslt"] = len(tslt_bytes)
+        output_sha256[f"{tag}.tvoc"] = hashlib.sha256(tvoc_bytes).hexdigest()
+        output_sha256[f"{tag}.tslt"] = hashlib.sha256(tslt_bytes).hexdigest()
 
     meta = {
         "pair": spec.pair,
@@ -135,16 +145,12 @@ def convert_pair_from_dir(
             spec.vocab.filename: _sha256_file(vocab_path),
             spec.shortlist.filename: _sha256_file(lex_path),
         },
-        "output_bytes": {
-            f"{tag}.tmnt": len(tmnt_bytes),
-            f"{tag}.tvoc": len(tvoc_bytes),
-            f"{tag}.tslt": len(tslt_bytes),
+        "embedded_bytes": {
+            "tvoc": len(tvoc_bytes),
+            "tslt": len(tslt_bytes),
         },
-        "output_sha256": {
-            f"{tag}.tmnt": hashlib.sha256(tmnt_bytes).hexdigest(),
-            f"{tag}.tvoc": hashlib.sha256(tvoc_bytes).hexdigest(),
-            f"{tag}.tslt": hashlib.sha256(tslt_bytes).hexdigest(),
-        },
+        "output_bytes": output_bytes,
+        "output_sha256": output_sha256,
     }
     (out_dir / f"{tag}.manifest.json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=True) + "\n", encoding="utf-8"
@@ -174,15 +180,10 @@ def _verify_with_zig_runner(
         tf.write(json.dumps(payload, ensure_ascii=True))
         tmp_path = Path(tf.name)
     try:
-        cmd = [
-            str(zig_runner),
-            "--tmnt",
-            str(tmnt_path),
-            "--tvoc",
-            str(tvoc_path),
-            "--input-json",
-            str(tmp_path),
-        ]
+        cmd = [str(zig_runner), "--tmnt", str(tmnt_path)]
+        if tvoc_path.exists():
+            cmd.extend(["--tvoc", str(tvoc_path)])
+        cmd.extend(["--input-json", str(tmp_path)])
         raw = subprocess.check_output(cmd, text=True)  # noqa: S603
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -231,11 +232,12 @@ def generate_golden(
     tmnt_path = model_dir / f"{tag}.tmnt"
     tvoc_path = model_dir / f"{tag}.tvoc"
     tmnt_raw = tmnt_path.read_bytes()
-    tvoc_raw = tvoc_path.read_bytes()
     manifest = json.loads((model_dir / f"{tag}.manifest.json").read_text(encoding="utf-8"))
 
     runner = TmntRunner(tmnt_raw)
-    tok = TvocReader.open(tvoc_raw)
+    tok = runner.vocab_reader()
+    if tok is None:
+        tok = TvocReader.open(tvoc_path.read_bytes())
     cases: list[dict[str, object]] = []
     for sent in sentences:
         src_ids = tok.encode(sent, add_eos=True)
@@ -298,9 +300,10 @@ def _cmd_inspect(tmnt_path: Path, tvoc_path: Path | None) -> int:
         f"dec={runner.num_dec_layers} vocab={runner.vocab_size} flags={runner.model_flags:#x} "
         f"first_k={runner.shortlist_first_k}"
     )
-    if tvoc_path is not None:
-        tok = TvocReader.open(tvoc_path.read_bytes())
-        print(f"TVOC vocab={tok.vocab_size} model_type={tok.model_type} flags={tok.flags:#x}")
+    tok = TvocReader.open(tvoc_path.read_bytes()) if tvoc_path is not None else runner.vocab_reader()
+    if tok is not None:
+        src_kind = "standalone" if tvoc_path is not None else "embedded"
+        print(f"TVOC ({src_kind}) vocab={tok.vocab_size} model_type={tok.model_type} flags={tok.flags:#x}")
     return 0
 
 
@@ -320,6 +323,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--out-dir", type=Path, required=True)
     p_conv.add_argument("--max-seq", type=int, default=DEFAULT_MAX_SEQ)
     p_conv.add_argument("--allow-unpinned", action="store_true")
+    p_conv.add_argument(
+        "--emit-standalone-sidecars",
+        action="store_true",
+        help="Also write standalone .tvoc/.tslt files alongside the unified .tmnt container.",
+    )
 
     p_gold = sub.add_parser("emit-golden", help="Generate reference greedy decode goldens.")
     p_gold.add_argument("--pair", default="ko-en")
@@ -348,6 +356,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             args.out_dir,
             max_seq=args.max_seq,
             allow_unpinned=args.allow_unpinned,
+            emit_standalone_sidecars=args.emit_standalone_sidecars,
         )
         print(json.dumps(meta, indent=2, ensure_ascii=True))
         return 0

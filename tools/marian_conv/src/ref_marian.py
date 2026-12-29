@@ -350,8 +350,8 @@ class TmntRunner:
             self.eos_id,
             self.pad_id,
             self.ln_eps,
-            _,
-            _,
+            vocab_off,
+            vocab_bytes,
             sl_off,
             sl_bytes,
             tensor_count,
@@ -389,6 +389,13 @@ class TmntRunner:
                     arr = arr.reshape((rows, cols))
             self.slots.append(TmntSlotView(dtype, rows, cols, scale, zp, arr))
 
+        self.vocab_bytes: bytes | None = None
+        if vocab_bytes > 0:
+            if vocab_off < weights_off + weights_bytes or vocab_off + vocab_bytes > total_bytes:
+                msg = "invalid embedded TVOC span"
+                raise ValueError(msg)
+            self.vocab_bytes = raw[vocab_off : vocab_off + vocab_bytes]
+
         self.shortlist_first_k = 0
         self.shortlist_offs: np.ndarray | None = None
         self.shortlist_entries: np.ndarray | None = None
@@ -405,6 +412,16 @@ class TmntRunner:
             self.shortlist_entries = np.frombuffer(
                 sl_raw, dtype="<u4", offset=TSLT_HEADER_BYTES + (s_voc + 1) * 4
             )
+
+    def vocab_reader(self) -> TvocReader | None:
+        """Open embedded `TVOC` tokenizer from this `TMNT` container, if present."""
+        if self.vocab_bytes is None:
+            return None
+        tok = TvocReader.open(self.vocab_bytes)
+        if tok.vocab_size != self.vocab_size:
+            msg = f"embedded TVOC vocab_size {tok.vocab_size} != TMNT {self.vocab_size}"
+            raise ValueError(msg)
+        return tok
 
     def _matvec(self, x: np.ndarray, w_slot: int, b_slot: int | None) -> np.ndarray:
         """Execute symmetric activation-quantized `int8` matrix-vector multiply."""

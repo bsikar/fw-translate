@@ -166,17 +166,26 @@ fn writeTinyTmntDescriptors(out: []u8, weights_at: usize) usize {
     return cursor;
 }
 
-fn buildTinySsruTmnt(allocator: std.mem.Allocator) ![]u8 {
+fn buildTinySsruTmnt(allocator: std.mem.Allocator, tvoc_opt: ?[]const u8) ![]u8 {
     // vocab=6, d=2, d_ff=2, max_seq=4, enc=1, dec=1 (SSRU: 8 + 16 + 21 = 45 slots).
     const dir_end: usize = 84 + 45 * 24;
     const weights_at = std.mem.alignForward(usize, dir_end, 4);
     const max_payload: usize = 45 * 24;
+    const tvoc_len: usize = if (tvoc_opt) |vb| vb.len else 0;
     const sl_bytes: usize = 16 + (6 + 1 + 1) * 4;
-    const tmp = try allocator.alloc(u8, weights_at + max_payload + sl_bytes);
+    const tmp = try allocator.alloc(u8, weights_at + max_payload + tvoc_len + 4 + sl_bytes);
     errdefer allocator.free(tmp);
     @memset(tmp, 0);
 
-    const sl_off = writeTinyTmntDescriptors(tmp, weights_at);
+    const weights_end = writeTinyTmntDescriptors(tmp, weights_at);
+    var cursor = weights_end;
+    var vocab_off: usize = 0;
+    if (tvoc_opt) |vb| {
+        vocab_off = cursor;
+        @memcpy(tmp[cursor .. cursor + vb.len], vb);
+        cursor += vb.len;
+    }
+    const sl_off = std.mem.alignForward(usize, cursor, 4);
     const total = sl_off + sl_bytes;
     const out = try allocator.realloc(tmp, total);
 
@@ -197,11 +206,13 @@ fn buildTinySsruTmnt(allocator: std.mem.Allocator) ![]u8 {
     writeU32(out, 44, 0);
     writeU32(out, 48, 0);
     writeU32(out, 52, @bitCast(@as(f32, 1e-6)));
+    writeU32(out, 56, @intCast(vocab_off));
+    writeU32(out, 60, @intCast(tvoc_len));
     writeU32(out, 64, @intCast(sl_off));
     writeU32(out, 68, sl_bytes);
     writeU32(out, 72, 45);
     writeU32(out, 76, @intCast(weights_at));
-    writeU32(out, 80, @intCast(sl_off - weights_at));
+    writeU32(out, 80, @intCast(weights_end - weights_at));
 
     @memcpy(out[sl_off .. sl_off + 4], "TSLT");
     writeU16(out, sl_off + 4, 1);
@@ -217,15 +228,15 @@ fn buildTinySsruTmnt(allocator: std.mem.Allocator) ![]u8 {
     return out;
 }
 
-test "runner decodes tiny SSRU TMNT+TVOC+TSLT and runs batch parity" {
+test "runner decodes unified single-file SSRU TMNT (embedded TVOC+TSLT) and runs batch parity" {
     const alloc = std.testing.allocator;
     const tvoc = try buildTinyTvoc(alloc);
     defer alloc.free(tvoc);
-    const tmnt = try buildTinySsruTmnt(alloc);
+    const tmnt = try buildTinySsruTmnt(alloc, tvoc);
     defer alloc.free(tmnt);
 
     const sentences = [_][]const u8{"hi"};
-    var report = try runner.evaluateSentences(alloc, tmnt, tvoc, &sentences, 4, 3, true, true);
+    var report = try runner.evaluateSentences(alloc, tmnt, null, &sentences, 4, 3, true, true);
     defer report.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), report.cases.len);

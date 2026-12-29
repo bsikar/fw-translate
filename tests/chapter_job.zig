@@ -2,9 +2,10 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! End-to-end Zig tests for `chapter_job` and `chapter_checkpoint`:
-//! golden chapter TRN1 + host surface overlay fitting,
-//! simulated mid-chapter reset/resume byte equivalence, priority/coalescing,
-//! yield-to-reader/display, charge vs low-battery pausing, and cancel cleanup.
+//! golden chapter TRN1 + plain UTF-8 TSV glossary + host surface overlay fitting,
+//! simulated mid-chapter reset/resume via in-progress `TRN1` byte equivalence,
+//! priority/coalescing, yield-to-reader/display, charge vs low-battery pausing,
+//! and cancel cleanup.
 
 const std = @import("std");
 const fw_translate = @import("fw_translate");
@@ -26,8 +27,8 @@ const MockCtx = struct {
     ckpt_buf: [65536]u8 = undefined,
     trn1_len: usize = 0,
     trn1_buf: [65536]u8 = undefined,
-    tgl1_len: usize = 0,
-    tgl1_buf: [4096]u8 = undefined,
+    glossary_len: usize = 0,
+    glossary_buf: [4096]u8 = undefined,
     fail_on_ocr_page: ?u16 = null,
     load_existing_glossary: bool = false,
 };
@@ -193,15 +194,15 @@ fn mockCommitChapter(
     user: *anyopaque,
     chapter: *const job.ChapterSpec,
     trn1_bytes: []const u8,
-    tgl1_bytes: []const u8,
+    glossary_tsv_bytes: []const u8,
 ) job.Error!void {
     _ = chapter;
     const ctx: *MockCtx = @ptrCast(@alignCast(user));
-    if (trn1_bytes.len > ctx.trn1_buf.len or tgl1_bytes.len > ctx.tgl1_buf.len) return job.Error.InvalidSize;
+    if (trn1_bytes.len > ctx.trn1_buf.len or glossary_tsv_bytes.len > ctx.glossary_buf.len) return job.Error.InvalidSize;
     @memcpy(ctx.trn1_buf[0..trn1_bytes.len], trn1_bytes);
     ctx.trn1_len = trn1_bytes.len;
-    if (tgl1_bytes.len > 0) @memcpy(ctx.tgl1_buf[0..tgl1_bytes.len], tgl1_bytes);
-    ctx.tgl1_len = tgl1_bytes.len;
+    if (glossary_tsv_bytes.len > 0) @memcpy(ctx.glossary_buf[0..glossary_tsv_bytes.len], glossary_tsv_bytes);
+    ctx.glossary_len = glossary_tsv_bytes.len;
 }
 
 const mock_full_vtable: job.Hooks.VTable = .{
@@ -243,7 +244,7 @@ fn runSurfaceOverlayPaint(surf: *gfx.Surface) overlay.Paint {
     return gfx.paintTable(gfx.Surface, surf, &gfx.Capabilities.desktop_argb8888);
 }
 
-test "golden chapter end-to-end translates, builds glossary, fits overlay, and renders TRN1" {
+test "golden chapter end-to-end translates, builds TSV glossary, fits overlay, and renders TRN1" {
     const work_bytes = job.requiredWorkBytes();
     const work = try std.testing.allocator.alloc(u8, work_bytes);
     defer std.testing.allocator.free(work);
@@ -276,7 +277,12 @@ test "golden chapter end-to-end translates, builds glossary, fits overlay, and r
     try std.testing.expectEqual(@as(u16, 2), ctx.batch_items_max);
     try std.testing.expectEqual(@as(u32, 1), ctx.term_calls);
 
+    // Committed glossary is plain UTF-8 TSV.
+    const gview = try glossary.GlossaryView.open(ctx.glossary_buf[0..ctx.glossary_len]);
+    try std.testing.expectEqualStrings("Tanaka", (try gview.lookup(ja_tanaka_stem)).?);
+
     const view = try sidecar.SidecarView.open(ctx.trn1_buf[0..ctx.trn1_len]);
+    try std.testing.expect(!view.isInProgress());
     try std.testing.expectEqual(@as(u16, 3), view.header.page_count);
     try std.testing.expectEqual(@as(u32, 3), view.header.bubble_count);
     try std.testing.expectEqual(@backingInt(sidecar.Language.japanese), view.header.key.source_lang);
@@ -291,7 +297,7 @@ test "golden chapter end-to-end translates, builds glossary, fits overlay, and r
     try std.testing.expectEqual(@as(u32, 0xFF405060), surf.pixels[2 * 320 + 2]);
 }
 
-test "mid-chapter reset-resume across OCR, glossary, and translate stages matches golden TRN1 byte-for-byte" {
+test "mid-chapter reset-resume via in-progress TRN1 matches golden TRN1 byte-for-byte" {
     const work_bytes = job.requiredWorkBytes();
     const work = try std.testing.allocator.alloc(u8, work_bytes);
     defer std.testing.allocator.free(work);
@@ -335,6 +341,18 @@ test "mid-chapter reset-resume across OCR, glossary, and translate stages matche
         if (st.state == job.State.completed) break;
     }
 
+    // Checkpoints are valid in-progress TRN1 sidecars (never TRJC) and rejected by overlay.renderPage.
+    for (saved_lens, 0..) |clen, idx| {
+        try std.testing.expectEqualSlices(u8, "TRN1", saved_ckpts[idx][0..4]);
+        const cview = try sidecar.SidecarView.open(saved_ckpts[idx][0..clen]);
+        try std.testing.expect(cview.isInProgress());
+    }
+    var dmg_tmp: [4]overlay.Rect = undefined;
+    try std.testing.expectError(
+        error.InvalidState,
+        overlay.renderPage(&paint, saved_ckpts[0][0..saved_lens[0]], 0, policy.overlay_style, &dmg_tmp),
+    );
+
     // Tampered checkpoint fails closed with CrcMismatch before altering active state.
     saved_ckpts[0][saved_lens[0] - 1] ^= 0x55;
     try std.testing.expectError(job.Error.CrcMismatch, job.restoreCheckpoint(work, saved_ckpts[0][0..saved_lens[0]]));
@@ -369,7 +387,7 @@ test "mid-chapter reset-resume across OCR, glossary, and translate stages matche
         }
 
         try std.testing.expectEqualSlices(u8, golden_ctx.trn1_buf[0..golden_ctx.trn1_len], res_ctx.trn1_buf[0..res_ctx.trn1_len]);
-        try std.testing.expectEqualSlices(u8, golden_ctx.tgl1_buf[0..golden_ctx.tgl1_len], res_ctx.tgl1_buf[0..res_ctx.tgl1_len]);
+        try std.testing.expectEqualSlices(u8, golden_ctx.glossary_buf[0..golden_ctx.glossary_len], res_ctx.glossary_buf[0..res_ctx.glossary_len]);
     }
 }
 
@@ -454,24 +472,20 @@ test "yields to reader/display, pauses below battery threshold on battery, and r
     try job.enqueue(work, &testChapterSpec(3, 1, true, 3));
 
     var st: job.Status = .{};
-    // Advance page 0 OCR.
     st = try job.step(work, &.{ .battery_pct = 50 }, &hooks);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
 
-    // Reader active -> yields without invoking OCR.
     st = try job.step(work, &.{ .battery_pct = 50, .reader_active = true }, &hooks);
     try std.testing.expectEqual(job.State.yielded, st.state);
     try std.testing.expectEqual(job.PauseReason.reader_active, st.pause_reason);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
     try std.testing.expectEqual(job.ChapterState.paused, try job.queryChapter(work, 3, 1));
 
-    // Display busy -> yields cleanly.
     st = try job.step(work, &.{ .battery_pct = 50, .display_busy = true }, &hooks);
     try std.testing.expectEqual(job.State.yielded, st.state);
     try std.testing.expectEqual(job.PauseReason.display_busy, st.pause_reason);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
 
-    // Low battery on battery power -> paused_battery, held by hysteresis at 28%.
     st = try job.step(work, &.{ .battery_pct = 24, .charging = false }, &hooks);
     try std.testing.expectEqual(job.State.paused_battery, st.state);
     try std.testing.expectEqual(job.PauseReason.low_battery, st.pause_reason);
@@ -479,7 +493,6 @@ test "yields to reader/display, pauses below battery threshold on battery, and r
     try std.testing.expectEqual(job.State.paused_battery, st.state);
     try std.testing.expectEqual(@as(u16, 1), st.pages_ocr_done);
 
-    // Charging runs freely regardless of low battery percentage.
     st = try job.step(work, &.{ .battery_pct = 12, .charging = true }, &hooks);
     try std.testing.expectEqual(job.State.running, st.state);
     try std.testing.expectEqual(@as(u16, 2), st.pages_ocr_done);
@@ -489,7 +502,6 @@ test "chapter_job handles unaligned workspace buffer and cancel cleanup" {
     const work_bytes = job.requiredWorkBytes();
     try std.testing.expect(work_bytes > 0);
 
-    // Allocate + 1 byte to verify unaligned caller slices never trap or fail.
     const raw = try std.testing.allocator.alloc(u8, work_bytes + 1);
     defer std.testing.allocator.free(raw);
     const work = raw[1..];
@@ -520,7 +532,6 @@ test "chapter_job handles unaligned workspace buffer and cancel cleanup" {
 
     try std.testing.expectEqual(job.ChapterState.translating, try job.queryChapter(work, 77, 1));
 
-    // Cancel clears active NV checkpoint cleanly and drops active chapter.
     try job.cancel(work, 77, 1, &hooks);
     try std.testing.expect(ctx.ckpt_cleared);
     st = try job.getStatus(work);
@@ -595,8 +606,7 @@ test "checkpoint restore rejects mid-UTF-8 line break and duplicate reading_orde
         },
     };
     const breaks = [_]u16{ 1, eng0.len, eng1.len };
-    var tgl_buf: [128]u8 = undefined;
-    const tgl_len = try glossary.initEmptyWire(.korean, 1, &tgl_buf);
+    const tsv = "# lang: ko\n";
 
     var wire: [2048]u8 = undefined;
     const wire_len = try ckpt.serializeCheckpoint(.{
@@ -610,26 +620,26 @@ test "checkpoint restore rejects mid-UTF-8 line break and duplicate reading_orde
         .bubbles = &bubbles,
         .line_breaks = &breaks,
         .text_pool = pool,
-        .tgl1_bytes = tgl_buf[0..tgl_len],
+        .glossary_tsv = tsv,
     }, &wire);
 
     var out_pages: [4]sidecar.PageEntry = undefined;
     var out_bubbles: [4]sidecar.BubbleRecord = undefined;
     var out_breaks: [8]u16 = undefined;
     var out_pool: [64]u8 = undefined;
-    var out_tgl: [128]u8 = undefined;
+    var out_tsv: [128]u8 = undefined;
     const dst = ckpt.RestoreTarget{
         .pages = &out_pages,
         .bubbles = &out_bubbles,
         .line_breaks = &out_breaks,
         .text_pool = &out_pool,
-        .tgl1_bytes = &out_tgl,
+        .glossary_tsv = &out_tsv,
     };
 
-    // Uncorrupted checkpoint restores cleanly.
+    // Uncorrupted in-progress TRN1 checkpoint restores cleanly.
     _ = try ckpt.restoreCheckpoint(wire[0..wire_len], dst);
 
-    const bub_off = ckpt.ckpt_header_bytes + ckpt.chapter_spec_bytes + 8 + sidecar.page_bytes;
+    const bub_off = sidecar.header_bytes + sidecar.page_bytes;
     const breaks_off = bub_off + bubbles.len * sidecar.bubble_bytes;
 
     // 1. Corrupt first line break to byte 2 (middle of 3-byte UTF-8 sequence) + recompute CRC32.
@@ -638,7 +648,7 @@ test "checkpoint restore rejects mid-UTF-8 line break and duplicate reading_orde
     std.mem.writeInt(u16, bad_utf8[breaks_off..][0..2], 2, .little);
     std.mem.writeInt(u32, bad_utf8[12..16], 0, .little);
     std.mem.writeInt(u32, bad_utf8[12..16], std.hash.Crc32.hash(bad_utf8[0..wire_len]), .little);
-    try std.testing.expectError(error.ValidationFailed, ckpt.restoreCheckpoint(bad_utf8[0..wire_len], dst));
+    try std.testing.expectError(error.InvalidArg, ckpt.restoreCheckpoint(bad_utf8[0..wire_len], dst));
 
     // 2. Corrupt bubble 1 reading_order to duplicate 0 + recompute CRC32.
     var dup_ord: [2048]u8 = undefined;
@@ -646,5 +656,5 @@ test "checkpoint restore rejects mid-UTF-8 line break and duplicate reading_orde
     std.mem.writeInt(u16, dup_ord[bub_off + sidecar.bubble_bytes + 12 ..][0..2], 0, .little);
     std.mem.writeInt(u32, dup_ord[12..16], 0, .little);
     std.mem.writeInt(u32, dup_ord[12..16], std.hash.Crc32.hash(dup_ord[0..wire_len]), .little);
-    try std.testing.expectError(error.ValidationFailed, ckpt.restoreCheckpoint(dup_ord[0..wire_len], dst));
+    try std.testing.expectError(error.InvalidArg, ckpt.restoreCheckpoint(dup_ord[0..wire_len], dst));
 }

@@ -3,9 +3,9 @@
 //!
 //! Freestanding, zero-allocation background chapter translation scheduler
 //! tying together NPU detect+OCR, script language selection, per-series
-//! glossary extraction/masking/restoration, batched NMT translation, overlay
+//! UTF-8 TSV glossary extraction/masking/restoration, batched NMT translation,
 //! overlay typesetting, battery/reader/display yield gating, unread-first queue
-//! ordering, and CRC-32 per-page NV checkpoint recovery (`TRJC` -> `TRN1`).
+//! ordering, and CRC-32 per-page in-progress `TRN1` checkpoint recovery.
 
 const std = @import("std");
 const ckpt = @import("chapter_checkpoint.zig");
@@ -95,17 +95,17 @@ pub const Hooks = struct {
         load_glossary: ?*const fn (
             ctx: *anyopaque,
             title_id: u32,
-            out_tgl_buf: []u8,
+            out_tsv_buf: []u8,
         ) Error!usize = null,
         save_checkpoint: ?*const fn (
             ctx: *anyopaque,
-            ckpt_bytes: []const u8,
+            trn1_ckpt_bytes: []const u8,
         ) Error!void = null,
         commit_chapter: ?*const fn (
             ctx: *anyopaque,
             chapter: *const ChapterSpec,
             trn1_bytes: []const u8,
-            tgl1_bytes: []const u8,
+            glossary_tsv_bytes: []const u8,
         ) Error!void = null,
     };
 };
@@ -141,14 +141,13 @@ const Workspace = struct {
     bubble_count: u16 = 0,
     line_break_count: u32 = 0,
     text_pool_bytes: u32 = 0,
-    tgl1_len: u32 = 0,
+    glossary_len: u32 = 0,
 
     pages: [max_pages]sidecar.PageEntry = undefined,
     bubbles: [max_bubbles]sidecar.BubbleRecord = undefined,
     line_breaks: [max_line_breaks]u16 = undefined,
     text_pool: [max_text_pool]u8 = undefined,
-    tgl1_buf: [max_glossary_bytes]u8 = undefined,
-    tgl1_scratch: [max_glossary_bytes]u8 = undefined,
+    glossary_buf: [max_glossary_bytes]u8 = undefined,
     glossary_tbl: glossary.GlossaryTable = .{},
 
     io_buf: [io_buf_bytes]u8 = undefined,
@@ -220,7 +219,7 @@ pub fn init(work_buf: []u8, policy: *const Policy) Error!void {
     ws.bubble_count = 0;
     ws.line_break_count = 0;
     ws.text_pool_bytes = 0;
-    ws.tgl1_len = 0;
+    ws.glossary_len = 0;
 }
 
 /// Add a chapter request or coalesce cleanly if `(title_id, chapter_order)` matches existing entry.
@@ -280,7 +279,7 @@ pub fn cancel(work_buf: []u8, title_id: u32, chapter_order: u32, hooks: ?*const 
     return Error.NotFound;
 }
 
-/// Restore interrupted active chapter state from a CRC-32-checked `TRJC` checkpoint blob.
+/// Restore interrupted active chapter state from a CRC-32-checked in-progress `TRN1` checkpoint.
 pub fn restoreCheckpoint(work_buf: []u8, ckpt_bytes: []const u8) Error!void {
     const ws = try bindInitializedMut(work_buf);
     const meta = try ckpt.restoreCheckpoint(ckpt_bytes, .{
@@ -288,13 +287,13 @@ pub fn restoreCheckpoint(work_buf: []u8, ckpt_bytes: []const u8) Error!void {
         .bubbles = &ws.bubbles,
         .line_breaks = &ws.line_breaks,
         .text_pool = &ws.text_pool,
-        .tgl1_bytes = &ws.tgl1_buf,
+        .glossary_tsv = &ws.glossary_buf,
     });
 
-    if (meta.tgl1_len > 0) {
-        try ws.glossary_tbl.load(ws.tgl1_buf[0..meta.tgl1_len]);
+    if (meta.glossary_len > 0) {
+        try ws.glossary_tbl.load(ws.glossary_buf[0..meta.glossary_len]);
     } else {
-        ws.glossary_tbl = glossary.GlossaryTable.init(meta.resolved_lang, meta.chapter.sidecar_key.glossary_revision);
+        ws.glossary_tbl.reset(meta.resolved_lang, meta.chapter.sidecar_key.glossary_revision);
     }
 
     ws.active = meta.chapter;
@@ -307,7 +306,7 @@ pub fn restoreCheckpoint(work_buf: []u8, ckpt_bytes: []const u8) Error!void {
     ws.bubble_count = meta.bubble_count;
     ws.line_break_count = meta.line_break_count;
     ws.text_pool_bytes = meta.text_pool_bytes;
-    ws.tgl1_len = meta.tgl1_len;
+    ws.glossary_len = meta.glossary_len;
     ws.state = .running;
     ws.pause_reason = .none;
     ws.last_error = null;
@@ -439,11 +438,8 @@ fn activateNextQueued(ws: *Workspace) void {
     ws.bubble_count = 0;
     ws.line_break_count = 0;
     ws.text_pool_bytes = 0;
-    ws.tgl1_len = 0;
-    ws.glossary_tbl = glossary.GlossaryTable.init(
-        chosen.lang_hint,
-        chosen.sidecar_key.glossary_revision,
-    );
+    ws.glossary_len = 0;
+    ws.glossary_tbl.reset(chosen.lang_hint, chosen.sidecar_key.glossary_revision);
 }
 
 fn beatsQueueEntry(cand: QueueItem, cur: QueueItem) bool {
@@ -573,33 +569,27 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
 
     var loaded_existing = false;
     if (hooks.vtable.load_glossary) |load_fn| {
-        var tgl_len: usize = 0;
         var load_ok = true;
-        tgl_len = load_fn(hooks.ctx, ws.active.title_id, &ws.tgl1_buf) catch |e| switch (e) {
+        const tsv_len = load_fn(hooks.ctx, ws.active.title_id, &ws.glossary_buf) catch |e| switch (e) {
             Error.NotFound => blk: {
                 load_ok = false;
                 break :blk 0;
             },
             else => return e,
         };
-        if (load_ok and tgl_len > 0) {
-            if (tgl_len > ws.tgl1_buf.len) return Error.InvalidSize;
-            _ = try glossary.TglView.open(ws.tgl1_buf[0..tgl_len]);
-            ws.tgl1_len = @intCast(tgl_len);
+        if (load_ok and tsv_len > 0) {
+            if (tsv_len > ws.glossary_buf.len) return Error.InvalidSize;
+            try ws.glossary_tbl.load(ws.glossary_buf[0..tsv_len]);
+            if (ws.glossary_tbl.source_lang == .unknown and ws.resolved_lang != .unknown) {
+                ws.glossary_tbl.source_lang = ws.resolved_lang;
+            }
             loaded_existing = true;
         }
     }
 
     if (!loaded_existing) {
-        const len = try glossary.initEmptyWire(
-            ws.resolved_lang,
-            ws.active.sidecar_key.glossary_revision,
-            &ws.tgl1_buf,
-        );
-        ws.tgl1_len = @intCast(len);
+        ws.glossary_tbl.reset(ws.resolved_lang, ws.active.sidecar_key.glossary_revision);
     }
-
-    try ws.glossary_tbl.load(ws.tgl1_buf[0..ws.tgl1_len]);
 
     var added_terms: u32 = 0;
     if (ws.bubble_count > 0 and ws.resolved_lang != .unknown) {
@@ -622,25 +612,20 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
                 );
                 if (eng_len == 0 or eng_len > ws.stage_text_a.len) continue;
                 const eng_slice = ws.stage_text_a[0..eng_len];
-                const new_len = glossary.upsertWire(
-                    ws.tgl1_buf[0..ws.tgl1_len],
-                    cand.stem_slice,
-                    eng_slice,
-                    &ws.tgl1_scratch,
-                ) catch |e| switch (e) {
+                ws.glossary_tbl.upsert(cand.stem_slice, eng_slice) catch |e| switch (e) {
                     Error.InvalidSize => break,
                     else => return e,
                 };
-                @memcpy(ws.tgl1_buf[0..new_len], ws.tgl1_scratch[0..new_len]);
-                ws.tgl1_len = @intCast(new_len);
                 added_terms += 1;
             }
             if (added_terms > 0) {
-                try ws.glossary_tbl.load(ws.tgl1_buf[0..ws.tgl1_len]);
                 ws.active.sidecar_key.glossary_revision = ws.glossary_tbl.revision;
             }
         }
     }
+
+    const saved_len = try ws.glossary_tbl.save(&ws.glossary_buf);
+    ws.glossary_len = @intCast(saved_len);
 
     ws.stage = .translate_fit;
     return emitCheckpoint(ws, hooks);
@@ -682,7 +667,6 @@ fn translateAndFitPageBubbles(
 ) Error!void {
     if (page.bubble_count == 0) return;
     const batch_fn = hooks.vtable.translate_batch orelse return Error.NotSupported;
-    const tgl_view = try glossary.TglView.open(ws.tgl1_buf[0..ws.tgl1_len]);
     const nmt_model = lang.nmtModelFor(ws.resolved_lang);
     const batch_lim: usize = if (ws.policy.nmt_batch_max == 0) default_batch else ws.policy.nmt_batch_max;
 
@@ -697,7 +681,7 @@ fn translateAndFitPageBubbles(
         while (k < count) : (k += 1) {
             const b = ws.bubbles[@as(usize, page.first_bubble) + offset + k];
             const src_utf8 = ws.text_pool[b.source_text_off..][0..b.source_text_len];
-            const masked = try tgl_view.maskText(
+            const masked = try ws.glossary_tbl.maskText(
                 src_utf8,
                 ws.stage_text_a[masked_total..],
             );
@@ -722,7 +706,7 @@ fn translateAndFitPageBubbles(
             const span_end: u64 = @as(u64, span.off) + span.len;
             if (span_end > ws.stage_text_b.len) return Error.ValidationFailed;
             const masked_eng = ws.stage_text_b[span.off..][0..span.len];
-            const eng_len = try tgl_view.restoreText(
+            const eng_len = try ws.glossary_tbl.restoreText(
                 &ws.stage_plans[k],
                 masked_eng,
                 &ws.stage_restore,
@@ -801,7 +785,7 @@ fn runCommitSidecarStep(ws: *Workspace, hooks: *const Hooks) Error!void {
         hooks.ctx,
         &ws.active,
         ws.io_buf[0..trn1_len],
-        ws.tgl1_buf[0..ws.tgl1_len],
+        ws.glossary_buf[0..ws.glossary_len],
     );
 
     if (hooks.vtable.save_checkpoint) |save_fn| {
@@ -827,7 +811,7 @@ fn emitCheckpoint(ws: *Workspace, hooks: *const Hooks) Error!void {
         .bubbles = ws.bubbles[0..ws.bubble_count],
         .line_breaks = ws.line_breaks[0..ws.line_break_count],
         .text_pool = ws.text_pool[0..ws.text_pool_bytes],
-        .tgl1_bytes = ws.tgl1_buf[0..ws.tgl1_len],
+        .glossary_tsv = ws.glossary_buf[0..ws.glossary_len],
     }, &ws.io_buf);
 
     return save_fn(hooks.ctx, ws.io_buf[0..len]);
@@ -845,7 +829,7 @@ fn clearActiveChapter(ws: *Workspace) void {
     ws.bubble_count = 0;
     ws.line_break_count = 0;
     ws.text_pool_bytes = 0;
-    ws.tgl1_len = 0;
+    ws.glossary_len = 0;
 }
 
 fn buildStatus(ws: *const Workspace, state: State) Status {

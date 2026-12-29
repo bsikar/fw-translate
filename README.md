@@ -6,17 +6,17 @@ targeting embedded Cortex-M85 / Ethos-U55 and host builds.
 
 ## Components
 
-- `src/` -- Freestanding pure-Zig runtime library (`fw_translate`):
-  - `TRN1` per-chapter translation sidecar codec and `TGL1` glossary codec
+- `src/` -- Freestanding pure-Zig runtime library (`fw_translate`) built on **3 runtime binary containers (`NPU1`, `TMNT`, `TRN1`) + plain UTF-8 TSV**:
+  - `TRN1` per-chapter translation sidecar & in-progress resumable checkpoint (`flag_in_progress`) codec
+  - Plain UTF-8 TSV per-series glossary (`source\ttarget\n`, optional `#` comments), candidate extraction, and honorific masking/restoration
   - Q16 image crop/rotate/resize/quantize OCR preprocessor
   - DB text detector post-processing, bubble grouping, and furigana suppression
-  - `TCHR` charset container and greedy CTC decoder
-  - `TVOC` SentencePiece Unigram tokenizer
-  - `TMNT` / `TSLT` quantized int8 Marian SSRU neural machine translation engine (single and batched)
-  - `TRJC` resumable chapter job engine and bubble overlay fitter/renderer
-- `tools/translate_models/` -- Offline Ethos-U Vela OCR/detector model pipeline, `.tchr` tables, and golden tests.
-- `tools/translate_eval/` -- Synthetic MIT multilingual evaluation corpus and host/emulator accuracy + cycle benchmark harness.
-- `tools/marian_conv/` -- Mozilla Bergamot (`MPL-2.0`) Marian NMT converter (`TMNT`/`TVOC`/`TSLT`) and Zig parity runner.
+  - Greedy CTC decoder loading `TCHR` charsets directly from `NPU1` (`.npub`) `BAKED` `role=other` regions (`CharsetView.openFromNpub`)
+  - Unified `TMNT` quantized int8 Marian SSRU NMT engine (single and batched) embedding `TVOC` SentencePiece vocabulary (`vocabView`) and `TSLT` CSR shortlist (`shortlistView`)
+  - Resumable chapter job scheduler (checkpointing directly to in-progress `TRN1`) and bubble overlay fitter/renderer
+- `tools/translate_models/` -- Offline Ethos-U Vela OCR/detector model pipeline embedding `TCHR` charsets into `.npub` recognizer containers, plus golden tests.
+- `tools/translate_eval/` -- Synthetic MIT multilingual evaluation corpus, internal `TPAK` test harness fixture, and host/emulator accuracy + cycle benchmark harness.
+- `tools/marian_conv/` -- Mozilla Bergamot (`MPL-2.0`) Marian NMT converter emitting unified single-file `.tmnt` containers (weights + embedded `TVOC` + embedded `TSLT`) and Zig parity runner.
 - `docs/TMNT.md`, `docs/TRN1.md` -- Binary wire format specifications.
 
 ## Usage

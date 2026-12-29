@@ -392,9 +392,10 @@ def pack_tmnt(
     *,
     nmt_model_id: int,
     max_seq: int = DEFAULT_MAX_SEQ,
+    vocab_blob: bytes | None = None,
     shortlist_blob: bytes | None = None,
 ) -> bytes:
-    """Serialize a `MarianModel` (+ optional `TSLT`) into a `TMNT` v1 container."""
+    """Serialize a `MarianModel` (+ optional embedded `TVOC` and `TSLT`) into `TMNT` v1."""
     slots, flags, num_heads, num_enc, num_dec, d_model, d_ff = _build_tmnt_slots(
         model, vocab, max_seq
     )
@@ -410,9 +411,24 @@ def pack_tmnt(
     descs, weight_chunks, weights_end = _encode_tmnt_slots(slots, weights_off)
     weights_bytes = weights_end - weights_off
 
-    sl_off = weights_end if shortlist_blob is not None else 0
-    sl_bytes = len(shortlist_blob) if shortlist_blob is not None else 0
-    total_bytes = weights_end + sl_bytes
+    tail_cursor = weights_end
+    vocab_off = 0
+    vocab_bytes = 0
+    if vocab_blob is not None:
+        vocab_off = tail_cursor
+        vocab_bytes = len(vocab_blob)
+        tail_cursor += vocab_bytes
+
+    sl_pad = 0
+    sl_off = 0
+    sl_bytes = 0
+    if shortlist_blob is not None:
+        aligned_sl = _align_up4(tail_cursor)
+        sl_pad = aligned_sl - tail_cursor
+        sl_off = aligned_sl
+        sl_bytes = len(shortlist_blob)
+        tail_cursor = aligned_sl + sl_bytes
+    total_bytes = tail_cursor
 
     header = struct.pack(
         "<IHHIIIBBBBHHHHI4If7I",
@@ -436,8 +452,8 @@ def pack_tmnt(
         eos_id,
         pad_id,
         LN_EPS_MARIAN,
-        0,
-        0,
+        vocab_off,
+        vocab_bytes,
         sl_off,
         sl_bytes,
         tensor_count,
@@ -450,7 +466,11 @@ def pack_tmnt(
         out.extend(bytes(weights_off - dir_end))
     for chunk in weight_chunks:
         out.extend(chunk)
+    if vocab_blob is not None:
+        out.extend(vocab_blob)
     if shortlist_blob is not None:
+        if sl_pad:
+            out.extend(bytes(sl_pad))
         out.extend(shortlist_blob)
 
     payload_crc = zlib.crc32(out[weights_off:total_bytes]) & 0xFFFFFFFF

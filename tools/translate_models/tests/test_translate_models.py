@@ -26,7 +26,9 @@ from tchr_format import (  # noqa: E402
     DeterministicPrng,
     build_pruned_vocab,
     decode_tchr,
+    embed_tchr_in_npub,
     encode_tchr,
+    extract_tchr_from_npub,
 )
 from vela_compat_check import check_npub_bytes, fnv1a32  # noqa: E402
 
@@ -212,6 +214,28 @@ class TestVelaCompatAndQatHelpers(unittest.TestCase):
             not check_npub_bytes(self._build_synthetic_npub(), sram_kib=1700.0).ok,
             "SRAM budget overflow should fail",
         )
+
+    def test_embed_and_extract_tchr_in_npub(self) -> None:
+        """Embedding TCHR as a BAKED role=other region preserves NPU1 validity and round-trips."""
+        base_npub = self._build_synthetic_npub()
+        tchr_raw = encode_tchr(["", "\u3042", "\u3044", "A"], ocr_model=2)
+        merged = embed_tchr_in_npub(base_npub, tchr_raw)
+
+        rep = check_npub_bytes(merged, sram_kib=512.0, cpu_operators=0)
+        _expect(rep.ok, f"merged .npub failed check: {rep.errors}")
+        _expect(rep.region_count == 2, f"expected 2 regions, got {rep.region_count}")
+        _expect(rep.regions[1].role == 4, f"expected role=4 (other), got {rep.regions[1].role}")
+        _expect(rep.regions[1].flags == 1, f"expected BAKED flag, got {rep.regions[1].flags}")
+
+        extracted = extract_tchr_from_npub(merged)
+        _expect(extracted.ocr_model == 2, f"ocr_model mismatch: {extracted.ocr_model}")
+        _expect(
+            extracted.tokens == ("", "\u3042", "\u3044", "A"),
+            f"tokens mismatch: {extracted.tokens}",
+        )
+
+        with self.assertRaises(ValueError):
+            extract_tchr_from_npub(base_npub)
 
     def test_qat_fake_quant_tensor_pure_clamps_and_scales(self) -> None:
         """Pure-Python symmetric INT8 fake quantization preserves scale and endpoints."""

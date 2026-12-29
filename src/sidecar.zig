@@ -2,8 +2,10 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Freestanding `TRN1` per-chapter translation sidecar reader and writer.
-//! Performs zero heap allocations, validates all section bounds, CRC-32,
-//! reading-order permutations, line breaks, and UTF-8 spans before publishing.
+//! Supports both finalized chapter sidecars (`flags == 0`) and in-progress
+//! resumable checkpoints (`flags & flag_in_progress != 0`). Performs zero
+//! heap allocations, validates all section bounds, CRC-32, reading-order
+//! permutations, line breaks, and UTF-8 spans before publishing.
 
 const std = @import("std");
 const crc32 = @import("crc32.zig");
@@ -21,6 +23,11 @@ pub const max_page_bubbles: u16 = 1024;
 pub const max_confidence_bps: u16 = 10000;
 pub const chapter_hash_bytes: usize = 32;
 pub const bflag_glossary: u8 = 1 << 0;
+
+/// Header flag indicating an in-progress resumable chapter checkpoint rather
+/// than a finalized translation sidecar.
+pub const flag_in_progress: u16 = 1 << 0;
+pub const flag_valid_mask: u16 = flag_in_progress;
 
 /// Translation source script / language identifier.
 pub const Language = enum(u8) {
@@ -88,13 +95,32 @@ pub const SidecarKey = struct {
     reserved: [3]u8 = .{ 0, 0, 0 },
 };
 
+/// Resume progress metadata carried in the `TRN1` header when `flag_in_progress` is set.
+/// All fields must be zero in finalized (`flags == 0`) sidecars.
+pub const ResumeMeta = struct {
+    /// Total pages in the target chapter (`>= page_count` when in progress).
+    total_page_count: u16 = 0,
+    /// Number of leading pages `[0 .. pages_translated_done)` already translated and fitted
+    /// (also the `next_page_index` to translate when resuming `translate_fit`).
+    pages_translated_done: u16 = 0,
+    /// Active job pipeline stage (`1..4`).
+    stage: u8 = 0,
+    /// Packed job hint bits (bits 0..1 = lang_hint, bits 2..3 = trigger, bit 4 = unread).
+    meta_bits: u8 = 0,
+    /// Monotonic checkpoint sequence number (`> 0` when in progress).
+    checkpoint_seq: u32 = 0,
+    /// Byte length of optional trailing resume metadata immediately after `text_pool`.
+    trailer_bytes: u32 = 0,
+};
+
 /// Validated `TRN1` header view.
 pub const SidecarHeader = struct {
+    flags: u16 = 0,
     total_bytes: u32,
     file_crc32: u32,
     key: SidecarKey,
     page_count: u16,
-    reserved: u16,
+    resume_meta: ResumeMeta = .{},
     bubble_count: u32,
     line_break_count: u32,
     text_pool_bytes: u32,
@@ -149,13 +175,15 @@ pub const BubbleInput = struct {
     english_text: []const u8,
 };
 
-/// Computed byte offsets of all four variable sections in a `TRN1` container.
+/// Computed byte offsets of all variable sections in a `TRN1` container.
 pub const Sections = struct {
     page_table_off: usize,
     bubble_table_off: usize,
     line_break_table_off: usize,
     text_pool_off: usize,
     text_pool_bytes: usize,
+    trailer_off: usize,
+    trailer_bytes: usize,
     total_bytes: usize,
 };
 
@@ -170,7 +198,9 @@ pub const SidecarView = struct {
         if (bytes.len < header_bytes) return Error.InvalidSize;
         if (readU32Le(bytes[0..4]) != magic) return Error.InvalidArg;
         if (readU16Le(bytes[4..6]) != version) return Error.NotSupported;
-        if (readU16Le(bytes[6..8]) != 0) return Error.NotSupported;
+
+        const flags = readU16Le(bytes[6..8]);
+        if ((flags & ~flag_valid_mask) != 0) return Error.NotSupported;
 
         const total_u32 = readU32Le(bytes[8..12]);
         if (@as(u64, total_u32) != @as(u64, bytes.len)) return Error.InvalidSize;
@@ -191,33 +221,69 @@ pub const SidecarView = struct {
         try validateKey(&key);
 
         const page_count = readU16Le(bytes[0x44..0x46]);
-        const reserved1 = readU16Le(bytes[0x46..0x48]);
-        if (reserved1 != 0) return Error.InvalidArg;
-        if (!allZero(bytes[0x54..0x60])) return Error.InvalidArg;
-
         const bubble_count = readU32Le(bytes[0x48..0x4C]);
         const line_break_count = readU32Le(bytes[0x4C..0x50]);
         const text_pool_bytes = readU32Le(bytes[0x50..0x54]);
 
-        const sections = try computeSections(page_count, bubble_count, line_break_count, text_pool_bytes);
+        var resume_meta = ResumeMeta{};
+        const in_progress = (flags & flag_in_progress) != 0;
+        if (in_progress) {
+            resume_meta = .{
+                .total_page_count = readU16Le(bytes[0x46..0x48]),
+                .pages_translated_done = readU16Le(bytes[0x54..0x56]),
+                .stage = bytes[0x56],
+                .meta_bits = bytes[0x57],
+                .checkpoint_seq = readU32Le(bytes[0x58..0x5C]),
+                .trailer_bytes = readU32Le(bytes[0x5C..0x60]),
+            };
+            try validateResumeMeta(resume_meta, page_count);
+        } else {
+            if (readU16Le(bytes[0x46..0x48]) != 0) return Error.InvalidArg;
+            if (!allZero(bytes[0x54..0x60])) return Error.InvalidArg;
+        }
+
+        const sections = try computeSectionsWithTrailer(
+            page_count,
+            bubble_count,
+            line_break_count,
+            text_pool_bytes,
+            resume_meta.trailer_bytes,
+        );
         if (sections.total_bytes != bytes.len) return Error.InvalidSize;
 
-        try validateWireTables(bytes, page_count, bubble_count, line_break_count, sections);
+        const translated_pages = if (in_progress) resume_meta.pages_translated_done else page_count;
+        try validateWireTables(bytes, page_count, translated_pages, bubble_count, line_break_count, sections);
 
         return .{
             .bytes = bytes,
             .header = .{
+                .flags = flags,
                 .total_bytes = total_u32,
                 .file_crc32 = stored_crc,
                 .key = key,
                 .page_count = page_count,
-                .reserved = reserved1,
+                .resume_meta = resume_meta,
                 .bubble_count = bubble_count,
                 .line_break_count = line_break_count,
                 .text_pool_bytes = text_pool_bytes,
             },
             .sections = sections,
         };
+    }
+
+    /// Return true when this `TRN1` represents an in-progress resumable checkpoint.
+    pub fn isInProgress(self: SidecarView) bool {
+        return (self.header.flags & flag_in_progress) != 0;
+    }
+
+    /// Borrow optional trailing resume metadata bytes (empty slice for finalized `TRN1`).
+    pub fn resumeTrailer(self: SidecarView) []const u8 {
+        return self.bytes[self.sections.trailer_off..][0..self.sections.trailer_bytes];
+    }
+
+    /// Borrow raw UTF-8 text pool slice directly inside `self.bytes`.
+    pub fn textPool(self: SidecarView) []const u8 {
+        return self.bytes[self.sections.text_pool_off..][0..self.sections.text_pool_bytes];
     }
 
     /// Return true iff chapter hash, model versions, glossary revision, and language match.
@@ -235,6 +301,12 @@ pub const SidecarView = struct {
     pub fn bubbleAt(self: SidecarView, bubble_index: u32) Error!BubbleRecord {
         if (bubble_index >= self.header.bubble_count) return Error.OutOfRange;
         return readBubbleRecord(self.bytes, self.sections.bubble_table_off, bubble_index);
+    }
+
+    /// Decode `u16` line break entry at global index `index`.
+    pub fn lineBreakAt(self: SidecarView, index: u32) Error!u16 {
+        if (index >= self.header.line_break_count) return Error.OutOfRange;
+        return readU16Le(self.bytes[self.sections.line_break_table_off + @as(usize, index) * 2 ..][0..2]);
     }
 
     /// Borrow UTF-8 source text slice directly inside `self.bytes`.
@@ -290,12 +362,35 @@ pub fn validateKey(key: *const SidecarKey) Error!void {
     if (!allZero(&key.reserved)) return Error.InvalidArg;
 }
 
+fn validateResumeMeta(meta: ResumeMeta, page_count: u16) Error!void {
+    if (meta.total_page_count == 0 or page_count > meta.total_page_count) {
+        return Error.ValidationFailed;
+    }
+    if (meta.pages_translated_done > page_count) {
+        return Error.ValidationFailed;
+    }
+    if (meta.stage == 0 or meta.stage > 4) return Error.InvalidArg;
+    if (meta.checkpoint_seq == 0) return Error.InvalidArg;
+    if ((meta.meta_bits & 0xE0) != 0) return Error.InvalidArg;
+}
+
 /// Compute exact section layout with overflow protection.
 pub fn computeSections(
     page_count: u16,
     bubble_count: u32,
     line_break_count: u32,
     text_pool_bytes: u32,
+) Error!Sections {
+    return computeSectionsWithTrailer(page_count, bubble_count, line_break_count, text_pool_bytes, 0);
+}
+
+/// Compute exact section layout including optional in-progress resume trailer bytes.
+pub fn computeSectionsWithTrailer(
+    page_count: u16,
+    bubble_count: u32,
+    line_break_count: u32,
+    text_pool_bytes: u32,
+    trailer_bytes: u32,
 ) Error!Sections {
     const pages_bytes: u64 = @as(u64, page_count) * page_bytes;
     const bubbles_bytes: u64 = @as(u64, bubble_count) * bubble_bytes;
@@ -304,7 +399,8 @@ pub fn computeSections(
     const b_off: u64 = @as(u64, header_bytes) + pages_bytes;
     const lb_off: u64 = b_off + bubbles_bytes;
     const tp_off: u64 = lb_off + breaks_bytes;
-    const total_u64: u64 = tp_off + @as(u64, text_pool_bytes);
+    const tr_off: u64 = tp_off + @as(u64, text_pool_bytes);
+    const total_u64: u64 = tr_off + @as(u64, trailer_bytes);
 
     if (total_u64 > std.math.maxInt(u32) or total_u64 > std.math.maxInt(usize)) {
         return Error.InvalidSize;
@@ -315,6 +411,8 @@ pub fn computeSections(
         .line_break_table_off = @intCast(lb_off),
         .text_pool_off = @intCast(tp_off),
         .text_pool_bytes = @intCast(text_pool_bytes),
+        .trailer_off = @intCast(tr_off),
+        .trailer_bytes = @intCast(trailer_bytes),
         .total_bytes = @intCast(total_u64),
     };
 }
@@ -352,7 +450,7 @@ pub fn requiredBytesForInputs(pages: []const PageEntry, bubbles: []const BubbleI
     );
 }
 
-/// Serialize a `TRN1` sidecar from rich Zig `BubbleInput` descriptors into `out_buf`.
+/// Serialize a finalized `TRN1` sidecar from rich Zig `BubbleInput` descriptors into `out_buf`.
 pub fn writeSidecarFromInputs(
     key: *const SidecarKey,
     pages: []const PageEntry,
@@ -386,7 +484,7 @@ pub fn writeSidecarFromInputs(
 
     try validateInputPageAndBubbleOrder(pages, bubbles);
 
-    writeHeaderBytes(out_buf[0..header_bytes], key, page_count, bubble_count, break_count, pool_bytes, sections.total_bytes);
+    writeHeaderBytes(out_buf[0..header_bytes], 0, key, .{}, page_count, bubble_count, break_count, pool_bytes, sections.total_bytes);
 
     var pi: usize = 0;
     while (pi < pages.len) : (pi += 1) {
@@ -442,7 +540,7 @@ pub fn writeSidecarFromInputs(
     return sections.total_bytes;
 }
 
-/// Serialize a `TRN1` sidecar from flat caller tables into `out_buf` with no partial writes on failure.
+/// Serialize a finalized `TRN1` sidecar from flat caller tables into `out_buf` with no partial writes on failure.
 pub fn writeSidecar(
     key: *const SidecarKey,
     pages: []const PageEntry,
@@ -451,26 +549,96 @@ pub fn writeSidecar(
     text_pool: []const u8,
     out_buf: []u8,
 ) Error!usize {
+    return writeFlatSidecarImpl(0, key, .{}, pages, bubbles, line_breaks, text_pool, &.{}, &.{}, out_buf);
+}
+
+/// Serialize an in-progress resumable `TRN1` checkpoint (`flag_in_progress` set) from flat tables.
+pub fn writeInProgressSidecar(
+    key: *const SidecarKey,
+    resume_meta_in: ResumeMeta,
+    pages: []const PageEntry,
+    bubbles: []const BubbleRecord,
+    line_breaks: []const u16,
+    text_pool: []const u8,
+    trailer: []const u8,
+    out_buf: []u8,
+) Error!usize {
+    return writeInProgressSidecarParts(key, resume_meta_in, pages, bubbles, line_breaks, text_pool, trailer, &.{}, out_buf);
+}
+
+/// Serialize an in-progress resumable `TRN1` checkpoint with a two-part trailing payload
+/// (e.g. fixed resume header + UTF-8 TSV glossary) without extra stack staging buffers.
+pub fn writeInProgressSidecarParts(
+    key: *const SidecarKey,
+    resume_meta_in: ResumeMeta,
+    pages: []const PageEntry,
+    bubbles: []const BubbleRecord,
+    line_breaks: []const u16,
+    text_pool: []const u8,
+    trailer_head: []const u8,
+    trailer_tail: []const u8,
+    out_buf: []u8,
+) Error!usize {
+    const total_trailer = std.math.add(usize, trailer_head.len, trailer_tail.len) catch return Error.InvalidSize;
+    if (total_trailer > std.math.maxInt(u32)) return Error.InvalidSize;
+    var meta = resume_meta_in;
+    meta.trailer_bytes = @intCast(total_trailer);
+    return writeFlatSidecarImpl(
+        flag_in_progress,
+        key,
+        meta,
+        pages,
+        bubbles,
+        line_breaks,
+        text_pool,
+        trailer_head,
+        trailer_tail,
+        out_buf,
+    );
+}
+
+fn writeFlatSidecarImpl(
+    flags: u16,
+    key: *const SidecarKey,
+    resume_meta: ResumeMeta,
+    pages: []const PageEntry,
+    bubbles: []const BubbleRecord,
+    line_breaks: []const u16,
+    text_pool: []const u8,
+    trailer_head: []const u8,
+    trailer_tail: []const u8,
+    out_buf: []u8,
+) Error!usize {
     try validateKey(key);
     if (pages.len > std.math.maxInt(u16)) return Error.InvalidSize;
     if (bubbles.len > std.math.maxInt(u32)) return Error.InvalidSize;
     if (line_breaks.len > std.math.maxInt(u32)) return Error.InvalidSize;
     if (text_pool.len > std.math.maxInt(u32)) return Error.InvalidSize;
 
-    const sections = try computeSections(
-        @intCast(pages.len),
+    const page_count: u16 = @intCast(pages.len);
+    const in_progress = (flags & flag_in_progress) != 0;
+    if (in_progress) {
+        try validateResumeMeta(resume_meta, page_count);
+    }
+
+    const sections = try computeSectionsWithTrailer(
+        page_count,
         @intCast(bubbles.len),
         @intCast(line_breaks.len),
         @intCast(text_pool.len),
+        if (in_progress) resume_meta.trailer_bytes else 0,
     );
     if (out_buf.len < sections.total_bytes) return Error.InvalidSize;
 
-    try validateFlatTables(pages, bubbles, line_breaks, text_pool);
+    const translated_pages = if (in_progress) resume_meta.pages_translated_done else page_count;
+    try validateFlatTables(pages, translated_pages, bubbles, line_breaks, text_pool);
 
     writeHeaderBytes(
         out_buf[0..header_bytes],
+        flags,
         key,
-        @intCast(pages.len),
+        resume_meta,
+        page_count,
         @intCast(bubbles.len),
         @intCast(line_breaks.len),
         @intCast(text_pool.len),
@@ -488,6 +656,12 @@ pub fn writeSidecar(
     }
     if (text_pool.len > 0) {
         @memcpy(out_buf[sections.text_pool_off..][0..text_pool.len], text_pool);
+    }
+    if (trailer_head.len > 0) {
+        @memcpy(out_buf[sections.trailer_off..][0..trailer_head.len], trailer_head);
+    }
+    if (trailer_tail.len > 0) {
+        @memcpy(out_buf[sections.trailer_off + trailer_head.len ..][0..trailer_tail.len], trailer_tail);
     }
 
     const crc = crc32.crc32WithZeroWindow(out_buf[0..sections.total_bytes], 12, 4);
@@ -533,6 +707,7 @@ fn validateInputPageAndBubbleOrder(pages: []const PageEntry, bubbles: []const Bu
 
 fn validateFlatTables(
     pages: []const PageEntry,
+    translated_pages: u16,
     bubbles: []const BubbleRecord,
     line_breaks: []const u16,
     text_pool: []const u8,
@@ -544,15 +719,20 @@ fn validateFlatTables(
         if (@as(u64, page.first_bubble) != expected_bubble) return Error.InvalidArg;
         if (expected_bubble > bubbles.len or page.bubble_count > bubbles.len - expected_bubble) return Error.InvalidArg;
 
+        const is_translated = pi < translated_pages;
         var seen: [16]u64 = @splat(0);
         var local: usize = 0;
         while (local < page.bubble_count) : (local += 1) {
             const b = bubbles[@as(usize, page.first_bubble) + local];
-            if (@as(u64, b.first_line_break) != expected_lb) return Error.InvalidArg;
-            if (expected_lb > line_breaks.len or b.line_count > line_breaks.len - expected_lb) return Error.InvalidArg;
-            try validateOneFlatBubble(page, b, line_breaks[@intCast(expected_lb)..][0..b.line_count], text_pool);
+            if (is_translated) {
+                if (@as(u64, b.first_line_break) != expected_lb) return Error.InvalidArg;
+                if (expected_lb > line_breaks.len or b.line_count > line_breaks.len - expected_lb) return Error.InvalidArg;
+                try validateOneFlatBubble(page, b, line_breaks[@intCast(expected_lb)..][0..b.line_count], text_pool);
+                expected_lb += b.line_count;
+            } else {
+                try validateUntranslatedBubble(page, b, text_pool);
+            }
             try markReadingOrder(&seen, page.bubble_count, b.reading_order);
-            expected_lb += b.line_count;
         }
         expected_bubble += page.bubble_count;
     }
@@ -562,6 +742,7 @@ fn validateFlatTables(
 fn validateWireTables(
     bytes: []const u8,
     page_count: u16,
+    translated_pages: u16,
     bubble_count: u32,
     line_break_count: u32,
     sections: Sections,
@@ -576,13 +757,11 @@ fn validateWireTables(
         if (@as(u64, page.first_bubble) != expected_bubble) return Error.InvalidArg;
         if (expected_bubble > bubble_count or page.bubble_count > bubble_count - expected_bubble) return Error.InvalidArg;
 
+        const is_translated = pi < translated_pages;
         var seen: [16]u64 = @splat(0);
         var local: u16 = 0;
         while (local < page.bubble_count) : (local += 1) {
             const b = readBubbleRecord(bytes, sections.bubble_table_off, page.first_bubble + local);
-            if (@as(u64, b.first_line_break) != expected_lb) return Error.InvalidArg;
-            if (expected_lb > line_break_count or b.line_count > line_break_count - expected_lb) return Error.InvalidArg;
-
             try validateBoxAndFlags(
                 b.x,
                 b.y,
@@ -602,16 +781,22 @@ fn validateWireTables(
             try markReadingOrder(&seen, page.bubble_count, b.reading_order);
 
             const src = try sliceTextPool(text_pool, b.source_text_off, b.source_text_len);
-            const eng = try sliceTextPool(text_pool, b.english_text_off, b.english_text_len);
-            if (!std.unicode.utf8ValidateSlice(src) or !std.unicode.utf8ValidateSlice(eng)) {
-                return Error.InvalidArg;
+            if (!std.unicode.utf8ValidateSlice(src)) return Error.InvalidArg;
+
+            if (is_translated) {
+                if (@as(u64, b.first_line_break) != expected_lb) return Error.InvalidArg;
+                if (expected_lb > line_break_count or b.line_count > line_break_count - expected_lb) return Error.InvalidArg;
+                const eng = try sliceTextPool(text_pool, b.english_text_off, b.english_text_len);
+                if (!std.unicode.utf8ValidateSlice(eng)) return Error.InvalidArg;
+                try validateWireLineBreaks(
+                    bytes[sections.line_break_table_off..][@as(usize, b.first_line_break) * 2 ..][0 .. @as(usize, b.line_count) * 2],
+                    b.line_count,
+                    eng,
+                );
+                expected_lb += b.line_count;
+            } else if (b.line_count != 0 or b.english_text_len != 0 or b.font_size_px != 0) {
+                return Error.ValidationFailed;
             }
-            try validateWireLineBreaks(
-                bytes[sections.line_break_table_off..][@as(usize, b.first_line_break) * 2 ..][0 .. @as(usize, b.line_count) * 2],
-                b.line_count,
-                eng,
-            );
-            expected_lb += b.line_count;
         }
         expected_bubble += page.bubble_count;
     }
@@ -643,6 +828,30 @@ fn validateOneFlatBubble(
     const src = try sliceTextPool(text_pool, b.source_text_off, b.source_text_len);
     const eng = try sliceTextPool(text_pool, b.english_text_off, b.english_text_len);
     try validateTextAndLineBreaks(src, eng, breaks);
+}
+
+fn validateUntranslatedBubble(page: PageEntry, b: BubbleRecord, text_pool: []const u8) Error!void {
+    try validateBoxAndFlags(
+        b.x,
+        b.y,
+        b.w,
+        b.h,
+        page.page_width,
+        page.page_height,
+        b.shape,
+        b.text_orientation,
+        b.corner_radius,
+        b.ocr_confidence_bps,
+        b.font_size_px,
+        b.bubble_flags,
+        &b.reserved,
+        b.english_text_len,
+    );
+    if (b.line_count != 0 or b.english_text_len != 0 or b.font_size_px != 0) {
+        return Error.ValidationFailed;
+    }
+    const src = try sliceTextPool(text_pool, b.source_text_off, b.source_text_len);
+    if (!std.unicode.utf8ValidateSlice(src)) return Error.InvalidArg;
 }
 
 fn validatePageHeader(page: PageEntry, expected_index: usize) Error!void {
@@ -731,7 +940,9 @@ fn validateWireLineBreaks(raw_breaks: []const u8, count: u16, eng: []const u8) E
 
 fn writeHeaderBytes(
     hdr: *[header_bytes]u8,
+    flags: u16,
     key: *const SidecarKey,
+    resume_meta: ResumeMeta,
     page_count: u16,
     bubble_count: u32,
     line_break_count: u32,
@@ -741,7 +952,7 @@ fn writeHeaderBytes(
     @memset(hdr, 0);
     writeU32Le(hdr[0..4], magic);
     writeU16Le(hdr[4..6], version);
-    writeU16Le(hdr[6..8], 0);
+    writeU16Le(hdr[6..8], flags);
     writeU32Le(hdr[8..12], @intCast(total_bytes));
     @memcpy(hdr[0x10..0x30], &key.chapter_hash);
     writeU32Le(hdr[0x30..0x34], key.detector_model_version);
@@ -750,10 +961,17 @@ fn writeHeaderBytes(
     writeU32Le(hdr[0x3C..0x40], key.glossary_revision);
     hdr[0x40] = key.source_lang;
     writeU16Le(hdr[0x44..0x46], page_count);
-    writeU16Le(hdr[0x46..0x48], 0);
     writeU32Le(hdr[0x48..0x4C], bubble_count);
     writeU32Le(hdr[0x4C..0x50], line_break_count);
     writeU32Le(hdr[0x50..0x54], text_pool_bytes);
+    if ((flags & flag_in_progress) != 0) {
+        writeU16Le(hdr[0x46..0x48], resume_meta.total_page_count);
+        writeU16Le(hdr[0x54..0x56], resume_meta.pages_translated_done);
+        hdr[0x56] = resume_meta.stage;
+        hdr[0x57] = resume_meta.meta_bits;
+        writeU32Le(hdr[0x58..0x5C], resume_meta.checkpoint_seq);
+        writeU32Le(hdr[0x5C..0x60], resume_meta.trailer_bytes);
+    }
 }
 
 fn readPageEntry(bytes: []const u8, table_off: usize, index: u16) PageEntry {
@@ -880,6 +1098,7 @@ test "worked example round-trips through writeSidecarFromInputs and SidecarView"
     try std.testing.expectEqualSlices(u8, "TRN1", buf[0..4]);
 
     const view = try test_sut.SidecarView.open(buf[0..written]);
+    try std.testing.expect(!view.isInProgress());
     try std.testing.expectEqual(@as(u32, 172), view.header.total_bytes);
     try std.testing.expectEqual(@as(u16, 1), view.header.page_count);
     try std.testing.expectEqual(@as(u32, 1), view.header.bubble_count);
@@ -902,6 +1121,75 @@ test "worked example round-trips through writeSidecarFromInputs and SidecarView"
     const got_breaks = try view.lineBreaks(0, &out_breaks);
     try std.testing.expectEqual(@as(u16, 2), got_breaks);
     try std.testing.expectEqualSlices(u16, &breaks, out_breaks[0..got_breaks]);
+}
+
+test "in-progress TRN1 checkpoint carries resume metadata, partial pages, and trailer" {
+    const key = testKey(.japanese);
+    const pages = [_]test_sut.PageEntry{
+        .{ .page_index = 0, .bubble_count = 1, .first_bubble = 0, .page_width = 600, .page_height = 800 },
+        .{ .page_index = 1, .bubble_count = 1, .first_bubble = 1, .page_width = 600, .page_height = 800 },
+    };
+    const pool = "src0Hi!src1";
+    const breaks = [_]u16{3};
+    const bubbles = [_]test_sut.BubbleRecord{
+        .{
+            .x = 10,
+            .y = 10,
+            .w = 100,
+            .h = 40,
+            .shape = 0,
+            .text_orientation = 0,
+            .corner_radius = 0,
+            .reading_order = 0,
+            .ocr_confidence_bps = 9200,
+            .font_size_px = 16,
+            .line_count = 1,
+            .first_line_break = 0,
+            .source_text_off = 0,
+            .source_text_len = 4,
+            .english_text_off = 4,
+            .english_text_len = 3,
+        },
+        .{
+            .x = 20,
+            .y = 20,
+            .w = 120,
+            .h = 50,
+            .shape = 0,
+            .text_orientation = 0,
+            .corner_radius = 0,
+            .reading_order = 0,
+            .ocr_confidence_bps = 9100,
+            .font_size_px = 0,
+            .line_count = 0,
+            .first_line_break = 0,
+            .source_text_off = 7,
+            .source_text_len = 4,
+            .english_text_off = 0,
+            .english_text_len = 0,
+        },
+    };
+    const trailer = "meta_tail";
+    var buf: [512]u8 = undefined;
+    const written = try test_sut.writeInProgressSidecar(&key, .{
+        .total_page_count = 4,
+        .pages_translated_done = 1,
+        .stage = 3,
+        .meta_bits = 0x12,
+        .checkpoint_seq = 5,
+    }, &pages, &bubbles, &breaks, pool, trailer, &buf);
+
+    try std.testing.expectEqualSlices(u8, "TRN1", buf[0..4]);
+    const view = try test_sut.SidecarView.open(buf[0..written]);
+    try std.testing.expect(view.isInProgress());
+    try std.testing.expectEqual(@as(u16, 2), view.header.page_count);
+    try std.testing.expectEqual(@as(u16, 4), view.header.resume_meta.total_page_count);
+    try std.testing.expectEqual(@as(u16, 1), view.header.resume_meta.pages_translated_done);
+    try std.testing.expectEqual(@as(u8, 3), view.header.resume_meta.stage);
+    try std.testing.expectEqual(@as(u32, 5), view.header.resume_meta.checkpoint_seq);
+    try std.testing.expectEqualStrings("Hi!", try view.englishText(0));
+    try std.testing.expectEqualStrings("src1", try view.sourceText(1));
+    try std.testing.expectEqualStrings(trailer, view.resumeTrailer());
 }
 
 test "multi-page non-linear reading order, empty pages, and shared pool round-trip" {
@@ -1055,7 +1343,6 @@ test "reader rejects corrupt headers, CRC mismatch, UTF-8 boundary split, and ba
     bad_crc[written - 1] ^= 0x01;
     try std.testing.expectError(error.CrcMismatch, test_sut.SidecarView.open(bad_crc[0..written]));
 
-    // Reject splitting a multi-byte UTF-8 sequence in line breaks.
     const split_breaks = [_]u16{ 2, 4 };
     const split_bubbles = [_]test_sut.BubbleInput{
         .{
