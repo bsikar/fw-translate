@@ -13,4 +13,6 @@ pub const TranslateError = error{
     CrcMismatch,
     ValidationFailed,
     OutOfRange,
+    NoSpace,
+    IoError,
 };

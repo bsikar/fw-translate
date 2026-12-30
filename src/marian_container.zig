@@ -28,8 +28,11 @@ pub const flag_decoder_ssru: u16 = 0x08;
 pub const flag_zero_bos: u16 = 0x10;
 pub const flag_valid_mask: u16 = 0x1F;
 
+pub const open_fast: u8 = 0x00;
 pub const open_verify_payload: u8 = 0x01;
 pub const open_valid_mask: u8 = 0x01;
+/// Upper bound on tensor quantization scale accepted by `TmntView.open` to avoid extreme overflow.
+pub const max_tensor_scale: f32 = 1.0e18;
 
 pub const global_tensor_count: usize = 8;
 pub const enc_layer_tensor_count: usize = 16;
@@ -97,8 +100,9 @@ pub const ShortlistView = struct {
         };
     }
 
-    /// Read alignment-safe `u32` candidate target token ID at entry index `idx`.
-    pub fn entryAt(self: ShortlistView, idx: u32) u32 {
+    /// Bounds-checked alignment-safe `u32` candidate target token ID at entry index `idx`.
+    pub fn entryAt(self: ShortlistView, idx: u32) Error!u32 {
+        if (idx >= self.entry_count) return Error.OutOfRange;
         const off = shortlist_header_bytes + (@as(usize, self.src_vocab_size) + 1 + @as(usize, idx)) * 4;
         return readU32(self.bytes, off);
     }
@@ -199,6 +203,9 @@ pub const WriteOpts = struct {
 
 /// Zero-copy validated view over a `TMNT` Marian NMT container in external memory.
 pub const TmntView = struct {
+    pub const open_fast: u8 = 0x00;
+    pub const open_verify_payload: u8 = 0x01;
+
     bytes: []const u8,
     header: MarianHeader,
     dir_off: usize,
@@ -255,6 +262,9 @@ pub const TmntView = struct {
         if (unk_id >= vocab_size or bos_id >= vocab_size or eos_id >= vocab_size or pad_id >= vocab_size) {
             return Error.ValidationFailed;
         }
+        if ((model_flags & flag_zero_bos) == 0 and bos_id == eos_id) {
+            return Error.ValidationFailed;
+        }
         if (!std.math.isFinite(ln_eps) or ln_eps <= 0.0) return Error.ValidationFailed;
 
         const expected_tensors = expectedTensorCountForFlags(model_flags, num_enc, num_dec);
@@ -273,7 +283,7 @@ pub const TmntView = struct {
         if (got_meta_crc != meta_crc) return Error.CrcMismatch;
 
         // Verify full payload CRC-32 (`[weights_off .. total_bytes)`) when requested.
-        if ((open_flags & open_verify_payload) != 0) {
+        if ((open_flags & TmntView.open_verify_payload) != 0) {
             const got_payload_crc = crc32.crc32(bytes[weights_off..total_bytes]);
             if (got_payload_crc != payload_crc) return Error.CrcMismatch;
         }
@@ -281,6 +291,7 @@ pub const TmntView = struct {
         // Optional trailing sections must fit cleanly inside `[weights_end .. total_bytes]` without overlapping.
         try validateSpan(vocab_off, vocab_bytes, weights_end, total_bytes);
         try validateSpan(sl_off, sl_bytes, weights_end, total_bytes);
+        if (sl_bytes > 0 and (sl_off & 3) != 0) return Error.ValidationFailed;
         if (vocab_bytes > 0 and sl_bytes > 0) {
             const vocab_end = try checkedAdd(@as(usize, vocab_off), vocab_bytes);
             const sl_end = try checkedAdd(@as(usize, sl_off), sl_bytes);
@@ -347,15 +358,24 @@ pub const TmntView = struct {
         };
     }
 
-    /// Borrow signed `int8` payload slice for a validated `.i8` tensor.
-    pub fn i8Slice(self: TmntView, ref: TensorRef) []const i8 {
-        const u8s = self.bytes[ref.data_off .. ref.data_off + ref.data_bytes];
+    /// Bounds-checked borrow of signed `int8` payload slice for a validated `.i8` tensor.
+    pub fn i8Slice(self: TmntView, ref: TensorRef) Error![]const i8 {
+        if (ref.dtype != .i8) return Error.ValidationFailed;
+        const end = try checkedAdd(ref.data_off, ref.data_bytes);
+        if (end > self.bytes.len) return Error.OutOfRange;
+        const u8s = self.bytes[ref.data_off..end];
         return std.mem.bytesAsSlice(i8, u8s);
     }
 
-    /// Alignment-safe little-endian `f32` read from a validated `.f32` tensor element index.
-    pub fn f32At(self: TmntView, ref: TensorRef, idx: usize) f32 {
-        return readF32(self.bytes, ref.data_off + idx * 4);
+    /// Bounds-checked alignment-safe little-endian `f32` read from a `.f32` tensor element index.
+    pub fn f32At(self: TmntView, ref: TensorRef, idx: usize) Error!f32 {
+        if (ref.dtype != .f32) return Error.ValidationFailed;
+        const byte_off = try checkedMul(idx, 4);
+        const elem_end = try checkedAdd(byte_off, 4);
+        if (elem_end > ref.data_bytes) return Error.OutOfRange;
+        const abs_off = try checkedAdd(ref.data_off, byte_off);
+        if (abs_off + 4 > self.bytes.len) return Error.OutOfRange;
+        return readF32(self.bytes, abs_off);
     }
 
     /// Borrow raw embedded `TVOC` vocabulary slice, or `null` when absent.
@@ -367,10 +387,19 @@ pub const TmntView = struct {
     }
 
     /// Return validated optional embedded `TVOC` tokenizer view, or `null` when absent.
+    /// Cross-checks `vocab_size` and special token IDs against the enclosing `TMNT` header.
     pub fn vocabView(self: TmntView) Error!?tokenizer.TvocView {
         const raw = self.vocabBytes() orelse return null;
         const tvoc = try tokenizer.TvocView.open(raw);
         if (tvoc.header.vocab_size != self.header.vocab_size) return Error.ValidationFailed;
+        if (tvoc.header.unk_id != self.header.unk_id) return Error.ValidationFailed;
+        if (tvoc.header.eos_id != self.header.eos_id) return Error.ValidationFailed;
+        if (tvoc.header.bos_id != tokenizer.none_id and tvoc.header.bos_id != self.header.bos_id) {
+            return Error.ValidationFailed;
+        }
+        if (tvoc.header.pad_id != tokenizer.none_id and tvoc.header.pad_id != self.header.pad_id) {
+            return Error.ValidationFailed;
+        }
         return tvoc;
     }
 
@@ -403,6 +432,12 @@ pub const TmntView = struct {
         try self.expectTensor(5, false, .f32, d, 1);
         try self.expectTensor(6, false, .f32, d, 1);
         try self.expectTensor(7, false, .f32, d, 1);
+        const enc_ln_g = try self.tensorAt(4);
+        const enc_ln_b = try self.tensorAt(5);
+        if ((enc_ln_g.dtype == .none) != (enc_ln_b.dtype == .none)) return Error.ValidationFailed;
+        const dec_ln_g = try self.tensorAt(6);
+        const dec_ln_b = try self.tensorAt(7);
+        if ((dec_ln_g.dtype == .none) != (dec_ln_b.dtype == .none)) return Error.ValidationFailed;
 
         var slot: usize = global_tensor_count;
         var el: u8 = 0;
@@ -483,11 +518,13 @@ pub const TmntView = struct {
         if (ref.data_off < self.weights_off or end > self.weights_off + self.weights_bytes) {
             return Error.ValidationFailed;
         }
-        if (!std.math.isFinite(ref.scale) or ref.scale <= 0.0) return Error.ValidationFailed;
+        if (!std.math.isFinite(ref.scale) or ref.scale <= 0.0 or ref.scale > max_tensor_scale) {
+            return Error.ValidationFailed;
+        }
         if (want_dtype == .f32) {
             var i: usize = 0;
             while (i < elems) : (i += 1) {
-                if (!std.math.isFinite(self.f32At(ref, i))) return Error.ValidationFailed;
+                if (!std.math.isFinite(try self.f32At(ref, i))) return Error.ValidationFailed;
             }
         }
     }
@@ -555,26 +592,19 @@ pub fn writeContainerWithVocabAndShortlist(
     const weights_off = alignUp4(header_bytes + dir_bytes);
     if (out.len < weights_off) return Error.InvalidSize;
 
-    const max_tensors = comptime expectedTensorCount(max_layers, max_layers);
     var cursor: usize = weights_off;
-    var offs: [max_tensors]u32 = undefined;
-    var lens: [max_tensors]u32 = @splat(0);
-    if (exp_count > offs.len) return Error.InvalidSize;
 
     for (inputs, 0..) |inp, idx| {
         const slot_off = header_bytes + idx * tensor_desc_bytes;
         if (inp.dtype == .none) {
             writeDesc(out, slot_off, 0, 0, 0, 0, 1.0, 0, 0);
-            offs[idx] = 0;
-            lens[idx] = 0;
             continue;
         }
         if (inp.alias_slot) |src_idx| {
             if (src_idx >= idx or inputs[src_idx].dtype == .none) return Error.InvalidArg;
-            const src_off = offs[src_idx];
-            const byte_len: u32 = lens[src_idx];
-            offs[idx] = src_off;
-            lens[idx] = byte_len;
+            const src_desc_off = header_bytes + src_idx * tensor_desc_bytes;
+            const src_off = readU32(out, src_desc_off + 0);
+            const byte_len = readU32(out, src_desc_off + 4);
             writeDesc(out, slot_off, src_off, byte_len, inp.rows, inp.cols, inp.scale, @backingInt(inp.dtype), inp.zero_point);
             continue;
         }
@@ -587,24 +617,20 @@ pub fn writeContainerWithVocabAndShortlist(
         const start_off_u32 = std.math.cast(u32, cursor) orelse return Error.InvalidSize;
         if (inp.dtype == .i8) {
             const len_u32 = std.math.cast(u32, inp.i8_data.len) orelse return Error.InvalidSize;
-            lens[idx] = len_u32;
             if (inp.i8_data.len > out.len - cursor) return Error.InvalidSize;
             for (inp.i8_data, 0..) |v, k| {
                 out[cursor + k] = @bitCast(v);
             }
             cursor += inp.i8_data.len;
-            offs[idx] = start_off_u32;
             writeDesc(out, slot_off, start_off_u32, len_u32, inp.rows, inp.cols, inp.scale, 1, inp.zero_point);
         } else {
             const byte_len = std.math.mul(usize, inp.f32_data.len, 4) catch return Error.InvalidSize;
             const len_u32 = std.math.cast(u32, byte_len) orelse return Error.InvalidSize;
-            lens[idx] = len_u32;
             if (byte_len > out.len - cursor) return Error.InvalidSize;
             for (inp.f32_data, 0..) |v, k| {
                 writeF32(out, cursor + k * 4, v);
             }
             cursor += byte_len;
-            offs[idx] = start_off_u32;
             writeDesc(out, slot_off, start_off_u32, len_u32, inp.rows, inp.cols, inp.scale, 2, 0);
         }
     }
@@ -739,6 +765,279 @@ fn validateSpan(off: u32, len: u32, min_off: usize, max_off: usize) Error!void {
     const end = try checkedAdd(@as(usize, off), len);
     if (end > max_off) return Error.InvalidSize;
 }
+
+/// Seekable byte-source callback for streaming `.tmnt` weights from SD / OSPI NOR
+/// without loading multi-tens-of-MiB models whole into SDRAM (RA8FW-2506).
+pub const StreamReader = struct {
+    ctx: *anyopaque,
+    read_at: *const fn (ctx: *anyopaque, offset: u64, dst: []u8) Error!usize,
+    total_bytes: u64,
+
+    pub fn readExact(self: StreamReader, offset: u64, dst: []u8) Error!void {
+        const end = std.math.add(u64, offset, dst.len) catch return Error.OutOfRange;
+        if (end > self.total_bytes) return Error.InvalidSize;
+        var done: usize = 0;
+        while (done < dst.len) {
+            const n = try self.read_at(self.ctx, offset + done, dst[done..]);
+            if (n == 0 or n > dst.len - done) return Error.InvalidSize;
+            done += n;
+        }
+    }
+};
+
+/// Validated metadata-only `TMNT` handle backed by a caller-supplied `meta_buf`
+/// (holding `[0..dir_end)`, typically ~2-6 KiB) + `StreamReader` for paged/row-chunked
+/// reads of weights, `TVOC`, and `TSLT` directly from flash/SD.
+pub const TmntStreamView = struct {
+    reader: StreamReader,
+    meta_bytes: []const u8,
+    header: MarianHeader,
+    dir_off: usize,
+    tensor_count: usize,
+    weights_off: usize,
+    weights_bytes: usize,
+
+    /// Minimum `meta_buf` capacity needed to hold the header + full tensor directory.
+    pub fn requiredMetaBytes(num_enc_layers: u8, num_dec_layers: u8, model_flags: u16) Error!usize {
+        if (num_enc_layers == 0 or num_enc_layers > max_layers or
+            num_dec_layers == 0 or num_dec_layers > max_layers)
+        {
+            return Error.ValidationFailed;
+        }
+        const count = expectedTensorCountForFlags(model_flags, num_enc_layers, num_dec_layers);
+        const dir_bytes = try checkedMul(count, tensor_desc_bytes);
+        return checkedAdd(header_bytes, dir_bytes);
+    }
+
+    /// Open and validate `TMNT` header + directory CRC-32 from `reader` into `meta_buf`.
+    /// Does not require loading weight payloads into RAM.
+    pub fn open(reader: StreamReader, meta_buf: []u8) Error!TmntStreamView {
+        if (reader.total_bytes < header_bytes or meta_buf.len < header_bytes) return Error.InvalidSize;
+        try reader.readExact(0, meta_buf[0..header_bytes]);
+
+        if (readU32(meta_buf, 0) != magic) return Error.ValidationFailed;
+        const ver = readU16(meta_buf, 4);
+        const model_flags = readU16(meta_buf, 6);
+        const total_bytes = readU32(meta_buf, 8);
+        const meta_crc = readU32(meta_buf, 12);
+        const payload_crc = readU32(meta_buf, 16);
+        const nmt_model = meta_buf[20];
+        const num_heads = meta_buf[21];
+        const num_enc = meta_buf[22];
+        const num_dec = meta_buf[23];
+        const d_model = readU16(meta_buf, 24);
+        const d_ff = readU16(meta_buf, 26);
+        const max_seq = readU16(meta_buf, 28);
+        const reserved0 = readU16(meta_buf, 30);
+        const vocab_size = readU32(meta_buf, 32);
+        const unk_id = readU32(meta_buf, 36);
+        const bos_id = readU32(meta_buf, 40);
+        const eos_id = readU32(meta_buf, 44);
+        const pad_id = readU32(meta_buf, 48);
+        const ln_eps = readF32(meta_buf, 52);
+        const vocab_off = readU32(meta_buf, 56);
+        const vocab_bytes = readU32(meta_buf, 60);
+        const sl_off = readU32(meta_buf, 64);
+        const sl_bytes = readU32(meta_buf, 68);
+        const tensor_count = readU32(meta_buf, 72);
+        const weights_off = readU32(meta_buf, 76);
+        const weights_bytes = readU32(meta_buf, 80);
+
+        if (ver != version or reserved0 != 0) return Error.ValidationFailed;
+        if ((model_flags & ~flag_valid_mask) != 0) return Error.ValidationFailed;
+        if (@as(u64, total_bytes) != reader.total_bytes) return Error.InvalidSize;
+        if (nmt_model < 1 or nmt_model > 3) return Error.ValidationFailed;
+        if (num_heads == 0 or d_model == 0 or d_model > max_d_model or (d_model % num_heads) != 0) {
+            return Error.ValidationFailed;
+        }
+        if (d_ff == 0 or d_ff > max_d_ff) return Error.ValidationFailed;
+        if (num_enc == 0 or num_enc > max_layers or num_dec == 0 or num_dec > max_layers) {
+            return Error.ValidationFailed;
+        }
+        if (max_seq < 2 or max_seq > max_seq_len) return Error.ValidationFailed;
+        if (vocab_size < 4) return Error.ValidationFailed;
+        if (unk_id >= vocab_size or bos_id >= vocab_size or eos_id >= vocab_size or pad_id >= vocab_size) {
+            return Error.ValidationFailed;
+        }
+        if ((model_flags & flag_zero_bos) == 0 and bos_id == eos_id) return Error.ValidationFailed;
+        if (!std.math.isFinite(ln_eps) or ln_eps <= 0.0) return Error.ValidationFailed;
+
+        const expected_tensors = expectedTensorCountForFlags(model_flags, num_enc, num_dec);
+        if (tensor_count != expected_tensors) return Error.ValidationFailed;
+
+        const dir_bytes = try checkedMul(@as(usize, tensor_count), tensor_desc_bytes);
+        const dir_end = try checkedAdd(header_bytes, dir_bytes);
+        if (meta_buf.len < dir_end) return Error.InvalidSize;
+        const aligned_weights_off = alignUp4(dir_end);
+        if (weights_off != aligned_weights_off or weights_off > total_bytes) return Error.ValidationFailed;
+        const weights_end = try checkedAdd(@as(usize, weights_off), weights_bytes);
+        if (weights_end > total_bytes) return Error.InvalidSize;
+
+        try reader.readExact(header_bytes, meta_buf[header_bytes..dir_end]);
+        const got_meta_crc = crc32.crc32WithZeroWindow(meta_buf[0..dir_end], 12, 4);
+        if (got_meta_crc != meta_crc) return Error.CrcMismatch;
+
+        try validateSpan(vocab_off, vocab_bytes, weights_end, total_bytes);
+        try validateSpan(sl_off, sl_bytes, weights_end, total_bytes);
+        if (sl_bytes > 0 and (sl_off & 3) != 0) return Error.ValidationFailed;
+        if (vocab_bytes > 0 and sl_bytes > 0) {
+            const vocab_end = try checkedAdd(@as(usize, vocab_off), vocab_bytes);
+            const sl_end = try checkedAdd(@as(usize, sl_off), sl_bytes);
+            if (!(vocab_end <= sl_off or sl_end <= vocab_off)) return Error.ValidationFailed;
+        }
+
+        const sv: TmntStreamView = .{
+            .reader = reader,
+            .meta_bytes = meta_buf[0..dir_end],
+            .header = .{
+                .total_bytes = total_bytes,
+                .meta_crc32 = meta_crc,
+                .payload_crc32 = payload_crc,
+                .vocab_size = vocab_size,
+                .unk_id = unk_id,
+                .bos_id = bos_id,
+                .eos_id = eos_id,
+                .pad_id = pad_id,
+                .vocab_off = vocab_off,
+                .vocab_bytes = vocab_bytes,
+                .shortlist_off = sl_off,
+                .shortlist_bytes = sl_bytes,
+                .ln_eps = ln_eps,
+                .version = ver,
+                .model_flags = model_flags,
+                .d_model = d_model,
+                .d_ff = d_ff,
+                .max_seq = max_seq,
+                .nmt_model = nmt_model,
+                .num_heads = num_heads,
+                .num_enc_layers = num_enc,
+                .num_dec_layers = num_dec,
+                .reserved = .{ 0, 0, 0, 0, 0, 0 },
+            },
+            .dir_off = header_bytes,
+            .tensor_count = @intCast(tensor_count),
+            .weights_off = @intCast(weights_off),
+            .weights_bytes = @intCast(weights_bytes),
+        };
+        var slot: usize = 0;
+        while (slot < sv.tensor_count) : (slot += 1) {
+            const ref = try sv.tensorAt(slot);
+            if (ref.dtype == .none) {
+                if (ref.data_bytes != 0) return Error.ValidationFailed;
+                continue;
+            }
+            const elem_bytes: usize = if (ref.dtype == .i8) 1 else 4;
+            const elems = try checkedMul(ref.rows, ref.cols);
+            const exp_bytes = try checkedMul(elems, elem_bytes);
+            if (ref.data_bytes != exp_bytes or (ref.data_off & 3) != 0) return Error.ValidationFailed;
+            const end = try checkedAdd(ref.data_off, ref.data_bytes);
+            if (ref.data_off < sv.weights_off or end > sv.weights_off + sv.weights_bytes) {
+                return Error.ValidationFailed;
+            }
+            if (!std.math.isFinite(ref.scale) or ref.scale <= 0.0 or ref.scale > max_tensor_scale) {
+                return Error.ValidationFailed;
+            }
+        }
+        const g4 = try sv.tensorAt(4);
+        const g5 = try sv.tensorAt(5);
+        if ((g4.dtype == .none) != (g5.dtype == .none)) return Error.ValidationFailed;
+        const g6 = try sv.tensorAt(6);
+        const g7 = try sv.tensorAt(7);
+        if ((g6.dtype == .none) != (g7.dtype == .none)) return Error.ValidationFailed;
+        return sv;
+    }
+
+    /// Read validated tensor metadata descriptor at `slot` from the in-RAM directory cache.
+    pub fn tensorAt(self: TmntStreamView, slot: usize) Error!TensorRef {
+        if (slot >= self.tensor_count) return Error.OutOfRange;
+        const off = self.dir_off + slot * tensor_desc_bytes;
+        const data_off = readU32(self.meta_bytes, off + 0);
+        const data_bytes = readU32(self.meta_bytes, off + 4);
+        const rows = readU32(self.meta_bytes, off + 8);
+        const cols = readU32(self.meta_bytes, off + 12);
+        const scale = readF32(self.meta_bytes, off + 16);
+        const dtype = DType.fromRaw(self.meta_bytes[off + 20]) orelse return Error.ValidationFailed;
+        const zp: i8 = @bitCast(self.meta_bytes[off + 21]);
+        if (self.meta_bytes[off + 22] != 0 or self.meta_bytes[off + 23] != 0) return Error.ValidationFailed;
+        return .{
+            .dtype = dtype,
+            .data_off = @intCast(data_off),
+            .data_bytes = @intCast(data_bytes),
+            .rows = @intCast(rows),
+            .cols = @intCast(cols),
+            .scale = scale,
+            .zero_point = zp,
+        };
+    }
+
+    /// Stream rows `[row_start .. row_start + row_count)` of an `.i8` tensor into `dst_rows`.
+    pub fn readI8Rows(
+        self: TmntStreamView,
+        ref: TensorRef,
+        row_start: usize,
+        row_count: usize,
+        dst_rows: []i8,
+    ) Error![]const i8 {
+        if (ref.dtype != .i8) return Error.ValidationFailed;
+        const row_end = try checkedAdd(row_start, row_count);
+        if (row_end > ref.rows) return Error.OutOfRange;
+        const byte_off = try checkedMul(row_start, ref.cols);
+        const byte_len = try checkedMul(row_count, ref.cols);
+        if (dst_rows.len < byte_len) return Error.InvalidSize;
+        const abs_off: u64 = @as(u64, ref.data_off) + @as(u64, byte_off);
+        const dst_u8: []u8 = std.mem.sliceAsBytes(dst_rows[0..byte_len]);
+        try self.reader.readExact(abs_off, dst_u8);
+        return dst_rows[0..byte_len];
+    }
+
+    /// Stream elements `[elem_start .. elem_start + elem_count)` of an `.f32` tensor into `dst`.
+    pub fn readF32Slice(
+        self: TmntStreamView,
+        ref: TensorRef,
+        elem_start: usize,
+        elem_count: usize,
+        dst: []f32,
+        io_tmp: []u8,
+    ) Error![]const f32 {
+        if (ref.dtype != .f32) return Error.ValidationFailed;
+        const total_elems = try checkedMul(ref.rows, ref.cols);
+        const elem_end = try checkedAdd(elem_start, elem_count);
+        if (elem_end > total_elems) return Error.OutOfRange;
+        if (dst.len < elem_count or io_tmp.len < 4) return Error.InvalidSize;
+
+        const chunk_elems_max = io_tmp.len / 4;
+        var done: usize = 0;
+        while (done < elem_count) {
+            const take = @min(chunk_elems_max, elem_count - done);
+            const byte_len = take * 4;
+            const abs_off: u64 = @as(u64, ref.data_off) + @as(u64, (elem_start + done) * 4);
+            try self.reader.readExact(abs_off, io_tmp[0..byte_len]);
+            var k: usize = 0;
+            while (k < take) : (k += 1) {
+                const v = readF32(io_tmp, k * 4);
+                if (!std.math.isFinite(v)) return Error.ValidationFailed;
+                dst[done + k] = v;
+            }
+            done += take;
+        }
+        return dst[0..elem_count];
+    }
+
+    /// Verify `payload_crc32` incrementally using a small caller-provided `io_tmp` buffer.
+    pub fn verifyPayloadCrc(self: TmntStreamView, io_tmp: []u8) Error!void {
+        if (io_tmp.len == 0) return Error.InvalidSize;
+        var crc: u32 = 0xFFFF_FFFF;
+        var cursor: u64 = self.weights_off;
+        const end: u64 = self.header.total_bytes;
+        while (cursor < end) {
+            const chunk: usize = @intCast(@min(@as(u64, io_tmp.len), end - cursor));
+            try self.reader.readExact(cursor, io_tmp[0..chunk]);
+            crc = crc32.update(crc, io_tmp[0..chunk]);
+            cursor += chunk;
+        }
+        if ((crc ^ 0xFFFF_FFFF) != self.header.payload_crc32) return Error.CrcMismatch;
+    }
+};
 
 const alignUp4 = util.alignUp4;
 const checkedAdd = util.checkedAddSize;

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Brighton Sikarskie
-"""Reproducible PyTorch CUDA (RTX 5070) INT8 fake-quantization (QAT) helper.
+"""Synthetic PyTorch INT8 fake-quantization (QAT) pipeline smoke demo.
 
-Runs short deterministic INT8 fake-quantization fine-tuning passes for the
-compact DB-style text detector (`det`) and CJK CTC OCR (`ja`/`ko`/`zh`)
-models using `cuda:0` when available (falling back to CPU for unit tests).
+Exercises a 3-layer dummy CNN on synthetic random tensors (`--allow-synthetic-demo`)
+to verify straight-through estimator (STE) fake-quantization plumbing and local
+CUDA/CPU execution. This script does NOT fine-tune real PaddleOCR detector or OCR
+checkpoints and is not invoked by `build_translate_models.py`.
 """
 
 from __future__ import annotations
@@ -66,7 +67,7 @@ def fake_quant_tensor_pure(values: list[float], bits: int = 8) -> tuple[list[flo
 
 
 def run_qat_finetune(cfg: QatConfig) -> QatSummary:
-    """Execute a deterministic INT8 fake-quantization fine-tuning run."""
+    """Execute a synthetic 3-layer dummy-CNN INT8 fake-quantization smoke test."""
     import torch  # noqa: PLC0415
     import torch.nn.functional as torch_f  # noqa: PLC0415
     from torch import nn  # noqa: PLC0415

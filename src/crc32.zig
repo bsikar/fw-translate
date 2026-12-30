@@ -16,6 +16,15 @@ fn stepByte(crc_in: u32, byte: u8) u32 {
     return crc;
 }
 
+/// Update an in-progress inverted IEEE 802.3 CRC-32 accumulator (start at `0xFFFF_FFFF`, finalize with `~crc`).
+pub fn update(crc_in: u32, bytes: []const u8) u32 {
+    var crc = crc_in;
+    for (bytes) |byte| {
+        crc = stepByte(crc, byte);
+    }
+    return crc;
+}
+
 /// Compute standard IEEE 802.3 CRC-32 over a byte slice.
 pub fn crc32(bytes: []const u8) u32 {
     var crc: u32 = 0xFFFF_FFFF;

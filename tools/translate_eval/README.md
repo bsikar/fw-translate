@@ -39,12 +39,15 @@ academic-only manga dataset images or annotations are included.
 zig build --build-file tools/translate_eval/build.zig run
 ```
 
-Full emulator benchmark:
+Full emulator benchmark (requires the companion Cortex-M85/Ethos-U55 emulator binary
+`ra8_emu` from [`bsikar/ra8-emulator`](https://github.com/bsikar/ra8-emulator) and the
+bare-metal `translate_eval_e2e.elf` harness from
+[`bsikar/ra8-firmware`](https://github.com/bsikar/ra8-firmware)):
 
 ```sh
 zig build --build-file tools/translate_eval/build.zig run -- \
-  --emu-bin <target_emu> \
-  --emu-elf translate_eval_e2e.elf \
+  --emu-bin /path/to/ra8_emu \
+  --emu-elf /path/to/translate_eval_e2e.elf \
   --emu-part cortex-m85 \
   --manifests tools/translate_models/generated/model_manifests.json
 ```
@@ -105,4 +108,4 @@ Target profile: Cortex-M85 (`CPUCLK0 = 1000 MHz`, `1024 KiB` MRAM, `1664 KiB` SR
 | Firmware static SRAM | `43,008 B` (`42.0 KiB`) | `2.5%` of 1664 KiB | `.bss` `42,528` B, `.data` `448` B, `.stack_canary` `32` B (`+32 KiB` stack = `74.0 KiB` / `4.4%`) |
 | Firmware static SDRAM (`.sdram_data`) | `2,994,376 B` (`2.86 MiB`) | `2.2%` of 128 MiB | `s_arena` `897,224` B + `s_tpak_buf` `2,097,152` B (`TPAK.BIN` payload `261,088` B; R `3.94 MB` / W `5.53 MB`) |
 | Vela 5.1.0 `.npub` peak SRAM (`det`) | `1,248,080 B` (`1218.83 KiB`) | `73.2%` of 1664 KiB | `det` `1218.83`, `zh` `572.69`, `ko` `562.86`, `ja` `445.48` KiB (`100%` NPU offload; `445.17 KiB` headroom) |
-| Vela 5.1.0 `.npub` OSPI total (4 models) | `8,121,540 B` (`7931.2 KiB`) | `3.0%` of 256 MiB | `det` `650,352` B, `ko` `2,476,360` B, `zh` `2,854,016` B, `ja` `2,140,812` B |
+| Vela 5.1.0 `.npub` OSPI total (4 models, 5-region manifest; +~`75 KiB` with embedded `TCHR` slot 5) | `8,121,540 B` (`7931.2 KiB`; `~8,196,304 B` / `8004.2 KiB` with embedded `TCHR`) | `3.1%` of 256 MiB | `det` `650,352` B, `ko` `2,476,360` B (+`16,969` B `TCHR`), `zh` `2,854,016` B (+`35,547` B `TCHR`), `ja` `2,140,812` B (+`22,193` B `TCHR`) |

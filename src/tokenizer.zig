@@ -14,7 +14,7 @@ pub const Error = err_mod.TranslateError;
 pub const magic = vocab.magic;
 pub const version = vocab.version;
 pub const header_bytes = vocab.header_bytes;
-const none_id = vocab.none_id;
+pub const none_id = vocab.none_id;
 
 const flag_add_dummy_prefix = vocab.flag_add_dummy_prefix;
 const flag_remove_extra_ws = vocab.flag_remove_extra_ws;

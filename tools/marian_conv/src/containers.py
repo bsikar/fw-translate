@@ -99,18 +99,50 @@ def pack_tvoc(vocab: SpmVocab, *, norm_fullwidth: bool = True) -> bytes:
     if norm_fullwidth:
         flags |= TVOC_FLAG_NORM_FULLWIDTH
 
+    if vocab_size < 1 or vocab_size > 262_144:
+        msg = f"TVOC vocab_size out of range: {vocab_size}"
+        raise ValueError(msg)
+    if vocab.unk_id >= vocab_size:
+        msg = f"TVOC unk_id {vocab.unk_id} >= vocab_size {vocab_size}"
+        raise ValueError(msg)
+    if _SPM_TO_TVOC_KIND.get(vocab.pieces[vocab.unk_id].kind, 0) != 1:
+        msg = f"TVOC unk_id {vocab.unk_id} piece kind must be unknown"
+        raise ValueError(msg)
+    for label, sid in (("bos_id", vocab.bos_id), ("eos_id", vocab.eos_id), ("pad_id", vocab.pad_id)):
+        if sid != 0xFFFF_FFFF and sid >= vocab_size:
+            msg = f"TVOC {label} {sid} >= vocab_size {vocab_size}"
+            raise ValueError(msg)
+
     normal_scores = [p.score for p in vocab.pieces if _SPM_TO_TVOC_KIND.get(p.kind, p.kind) == 0]
     min_normal = min(normal_scores) if normal_scores else 0.0
+    if not math.isfinite(min_normal):
+        msg = f"TVOC non-finite min_normal_score {min_normal}"
+        raise ValueError(msg)
 
     pool = bytearray()
     records = bytearray()
     encoded_texts: list[bytes] = []
-    for piece in vocab.pieces:
+    for pid, piece in enumerate(vocab.pieces):
+        if not math.isfinite(piece.score):
+            msg = f"TVOC piece {pid} has non-finite score {piece.score}"
+            raise ValueError(msg)
         raw_txt = piece.text.encode("utf-8")
+        if len(raw_txt) > 0xFFFF:
+            msg = f"TVOC piece {pid} length {len(raw_txt)} exceeds u16"
+            raise ValueError(msg)
+        tvoc_kind = _SPM_TO_TVOC_KIND.get(piece.kind, 0)
+        if tvoc_kind == 4:  # byte piece must match uppercase <0xHH>
+            if (
+                len(raw_txt) != 6
+                or not raw_txt.startswith(b"<0x")
+                or not raw_txt.endswith(b">")
+                or any(b not in b"0123456789ABCDEF" for b in raw_txt[3:5])
+            ):
+                msg = f"TVOC byte piece {pid} invalid format: {piece.text!r}"
+                raise ValueError(msg)
         encoded_texts.append(raw_txt)
         off = len(pool)
         pool.extend(raw_txt)
-        tvoc_kind = _SPM_TO_TVOC_KIND.get(piece.kind, 0)
         records.extend(struct.pack("<IHBBf", off, len(raw_txt), tvoc_kind, 0, piece.score))
 
     sorted_ids = sorted(range(vocab_size), key=lambda pid: (encoded_texts[pid], pid))
@@ -153,6 +185,15 @@ def pack_tslt(shortlist: BergamotShortlist, vocab_size: int) -> bytes:
     """Serialize a `BergamotShortlist` into a `TSLT` v1 CSR shortlist blob."""
     if len(shortlist.row_offsets) != vocab_size + 1:
         msg = f"shortlist row_offsets len {len(shortlist.row_offsets)} != {vocab_size + 1}"
+        raise ValueError(msg)
+    if int(shortlist.row_offsets[0]) != 0 or int(shortlist.row_offsets[-1]) != len(shortlist.target_ids):
+        msg = "shortlist row_offsets endpoints must match [0 .. len(target_ids)]"
+        raise ValueError(msg)
+    if np.any(shortlist.row_offsets[1:] < shortlist.row_offsets[:-1]):
+        msg = "shortlist row_offsets must be monotonically non-decreasing"
+        raise ValueError(msg)
+    if len(shortlist.target_ids) > 0 and int(np.max(shortlist.target_ids)) >= vocab_size:
+        msg = f"shortlist target_id {int(np.max(shortlist.target_ids))} >= vocab_size {vocab_size}"
         raise ValueError(msg)
     first_k = min(shortlist.first_k, vocab_size, 0xFFFF)
 

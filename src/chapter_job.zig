@@ -41,6 +41,9 @@ pub const Policy = struct {
     battery_min_pct: u8 = ckpt.default_batt_pct,
     battery_hysteresis_pct: u8 = 0,
     nmt_batch_max: u8 = ckpt.default_batch,
+    /// Emit in-progress `TRN1` checkpoints every N completed pages (plus page 1 and stage boundaries).
+    /// Reduces microSD/flash write amplification from 2*N+1 down to ~(2*N/interval)+2 (RA8FW-2518).
+    checkpoint_interval_pages: u16 = ckpt.default_ckpt_interval_pages,
     yield_to_reader: bool = true,
     yield_to_display: bool = true,
     overlay_style: overlay.Style = .{},
@@ -115,7 +118,7 @@ const QueueItem = struct {
     seq: u64 = 0,
 };
 
-const io_buf_bytes: usize = 36864;
+const io_buf_bytes: usize = 163840;
 const stage_buf_bytes: usize = 4096;
 
 /// Caller-owned workspace holding all scheduler state and bounded scratch pools.
@@ -128,11 +131,15 @@ const Workspace = struct {
 
     has_active: bool = false,
     battery_paused: bool = false,
+    retry_clear_checkpoint: bool = false,
+    ckpt_dirty: bool = false,
     state: State = .idle,
     stage: Stage = .none,
     pause_reason: PauseReason = .none,
     last_error: ?Error = null,
     resolved_lang: sidecar.Language = .unknown,
+    last_failed_title_id: u32 = 0,
+    last_failed_chapter_order: u32 = 0,
 
     active: ChapterSpec = .{},
     checkpoint_seq: u32 = 0,
@@ -142,6 +149,8 @@ const Workspace = struct {
     line_break_count: u32 = 0,
     text_pool_bytes: u32 = 0,
     glossary_len: u32 = 0,
+    elapsed_ms: u64 = 0,
+    ewma_page_ms: u32 = 0,
 
     pages: [max_pages]sidecar.PageEntry = undefined,
     bubbles: [max_bubbles]sidecar.BubbleRecord = undefined,
@@ -207,6 +216,12 @@ pub fn init(work_buf: []u8, policy: *const Policy) Error!void {
     ws.next_enqueue_seq = 1;
     ws.has_active = false;
     ws.battery_paused = false;
+    ws.retry_clear_checkpoint = false;
+    ws.ckpt_dirty = false;
+    ws.last_failed_title_id = 0;
+    ws.last_failed_chapter_order = 0;
+    ws.elapsed_ms = 0;
+    ws.ewma_page_ms = 0;
     ws.state = .idle;
     ws.stage = .none;
     ws.pause_reason = .none;
@@ -261,9 +276,11 @@ pub fn cancel(work_buf: []u8, title_id: u32, chapter_order: u32, hooks: ?*const 
         if (hooks) |h| {
             if (h.vtable.save_checkpoint) |save_fn| {
                 save_fn(h.ctx, &.{}) catch |e| {
+                    ws.retry_clear_checkpoint = true;
                     ws.last_error = e;
                     return e;
                 };
+                ws.retry_clear_checkpoint = false;
             }
         }
         return;
@@ -315,6 +332,10 @@ pub fn restoreCheckpoint(work_buf: []u8, ckpt_bytes: []const u8) Error!void {
     ws.state = .running;
     ws.pause_reason = .none;
     ws.last_error = null;
+    ws.retry_clear_checkpoint = false;
+    ws.ckpt_dirty = false;
+    ws.elapsed_ms = 0;
+    ws.ewma_page_ms = 0;
     removeMatchingQueueEntry(ws, &ws.active);
 }
 
@@ -328,8 +349,11 @@ pub fn getStatus(work_buf: []const u8) Error!Status {
 pub fn queryChapter(work_buf: []const u8, title_id: u32, chapter_order: u32) Error!ChapterState {
     const ws = try bindInitializedConst(work_buf);
     if (ws.has_active and ws.active.title_id == title_id and ws.active.chapter_order == chapter_order) {
-        if (ws.state == .yielded or ws.state == .paused_battery) return .paused;
-        return .translating;
+        return switch (ws.state) {
+            .yielded, .paused_battery, .paused_low_space => .paused,
+            .failed => .failed,
+            else => .translating,
+        };
     }
     var i: usize = 0;
     while (i < ws.queue_len) : (i += 1) {
@@ -337,7 +361,22 @@ pub fn queryChapter(work_buf: []const u8, title_id: u32, chapter_order: u32) Err
             return .queued;
         }
     }
+    if (ws.state == .failed and ws.last_failed_title_id == title_id and ws.last_failed_chapter_order == chapter_order) {
+        return .failed;
+    }
     return .none;
+}
+
+fn isTransientStorageError(e: Error) bool {
+    return e == Error.NoSpace or e == Error.IoError;
+}
+
+fn flushPendingCheckpointClear(ws: *Workspace, hooks: *const Hooks) void {
+    if (!ws.retry_clear_checkpoint) return;
+    if (hooks.vtable.save_checkpoint) |save_fn| {
+        save_fn(hooks.ctx, &.{}) catch return;
+    }
+    ws.retry_clear_checkpoint = false;
 }
 
 /// Advance at most one scheduling decision or per-page pipeline increment.
@@ -351,11 +390,19 @@ pub fn step(
         return Error.InvalidArg;
     }
 
+    // Retry any previously failed NV checkpoint deletion (e.g. after SD card pull during cancel/commit).
+    if (!ws.has_active) {
+        flushPendingCheckpointClear(ws, hooks);
+    }
+
     if (ws.state == .failed and ws.has_active) {
         return ws.last_error orelse Error.InvalidState;
     }
 
     if (applyPowerAndYieldGate(ws, env)) {
+        if (ws.has_active and ws.ckpt_dirty) {
+            emitCheckpoint(ws, hooks) catch {};
+        }
         return buildStatus(ws, ws.state);
     }
 
@@ -371,9 +418,35 @@ pub fn step(
 
     ws.state = .running;
     ws.pause_reason = .none;
+    if (env.step_elapsed_ms > 0) {
+        ws.elapsed_ms +|= env.step_elapsed_ms;
+        if (ws.ewma_page_ms == 0) {
+            ws.ewma_page_ms = env.step_elapsed_ms;
+        } else {
+            ws.ewma_page_ms = @intCast((@as(u64, ws.ewma_page_ms) * 3 + env.step_elapsed_ms) / 4);
+        }
+    }
     advanceActiveStage(ws, hooks) catch |e| {
+        if (isTransientStorageError(e)) {
+            // Transient ENOSPC / I/O error: pause resumable without losing progress or wedging forever.
+            ws.state = .paused_low_space;
+            ws.pause_reason = .low_storage;
+            ws.last_error = e;
+            return buildStatus(ws, .paused_low_space);
+        }
+        // Permanent chapter error: record failure metadata and dequeue cleanly so subsequent chapters proceed.
+        ws.last_failed_title_id = ws.active.title_id;
+        ws.last_failed_chapter_order = ws.active.chapter_order;
+        ws.has_active = false;
+        ws.stage = .none;
         ws.state = .failed;
         ws.last_error = e;
+        ws.ckpt_dirty = false;
+        if (hooks.vtable.save_checkpoint) |save_fn| {
+            save_fn(hooks.ctx, &.{}) catch {
+                ws.retry_clear_checkpoint = true;
+            };
+        }
         return e;
     };
 
@@ -444,7 +517,10 @@ fn activateNextQueued(ws: *Workspace) void {
     ws.line_break_count = 0;
     ws.text_pool_bytes = 0;
     ws.glossary_len = 0;
-    ws.glossary_tbl.reset(chosen.lang_hint, chosen.sidecar_key.glossary_revision);
+    ws.ckpt_dirty = false;
+    ws.elapsed_ms = 0;
+    ws.ewma_page_ms = 0;
+    ws.glossary_tbl.reset(chosen.lang_hint, if (chosen.sidecar_key.glossary_revision == 0) 1 else chosen.sidecar_key.glossary_revision);
 }
 
 fn beatsQueueEntry(cand: QueueItem, cur: QueueItem) bool {
@@ -472,12 +548,14 @@ fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
         return;
     }
 
+    const pool_base: usize = ws.text_pool_bytes;
+    const avail_pool = ws.text_pool[pool_base..];
     const ocr_res = try ocr_fn(
         hooks.ctx,
         &ws.active,
         ws.pages_ocr_done,
         &ws.stage_ocr_bubbles,
-        &ws.stage_text_a,
+        avail_pool,
     );
     const pw = ocr_res.page_w;
     const ph = ocr_res.page_h;
@@ -485,33 +563,30 @@ fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
     const text_len = ocr_res.text_len;
 
     if (pw == 0 or ph == 0) return Error.ValidationFailed;
-    if (bcount > max_page_bubbles or text_len > ws.stage_text_a.len) {
+    if (bcount > max_page_bubbles or text_len > avail_pool.len) {
         return Error.InvalidSize;
     }
     if (@as(u32, ws.bubble_count) + bcount > max_bubbles) {
         return Error.InvalidSize;
     }
 
-    const validated_text = ws.stage_text_a[0..text_len];
-    const extra_bytes = try ckpt.validateOcrBubbles(
+    const validated_text = avail_pool[0..text_len];
+    _ = try ckpt.validateOcrBubbles(
         ws.stage_ocr_bubbles[0..bcount],
         validated_text,
         pw,
         ph,
     );
-    if (@as(u64, ws.text_pool_bytes) + extra_bytes > max_text_pool) {
-        return Error.InvalidSize;
-    }
+
+    const saved_bubbles = ws.bubble_count;
+    const saved_pool = ws.text_pool_bytes;
+    const saved_pages_ocr = ws.pages_ocr_done;
+    const saved_stage = ws.stage;
 
     const first_bubble: u32 = ws.bubble_count;
-    var pool_cursor = ws.text_pool_bytes;
     var i: usize = 0;
     while (i < bcount) : (i += 1) {
         const src = ws.stage_ocr_bubbles[i];
-        const src_bytes = validated_text[src.source_off..][0..src.source_len];
-        if (src_bytes.len > 0) {
-            @memcpy(ws.text_pool[pool_cursor..][0..src_bytes.len], src_bytes);
-        }
         ws.bubbles[ws.bubble_count] = .{
             .x = src.x,
             .y = src.y,
@@ -525,7 +600,7 @@ fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
             .font_size_px = 0,
             .line_count = 0,
             .first_line_break = 0,
-            .source_text_off = pool_cursor,
+            .source_text_off = @intCast(pool_base + src.source_off),
             .source_text_len = src.source_len,
             .english_text_off = 0,
             .english_text_len = 0,
@@ -533,7 +608,6 @@ fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
             .reserved = .{ 0, 0, 0 },
         };
         ws.bubble_count += 1;
-        pool_cursor += src.source_len;
     }
 
     ws.pages[ws.pages_ocr_done] = .{
@@ -543,13 +617,23 @@ fn runOcrPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
         .bubble_count = bcount,
         .first_bubble = first_bubble,
     };
-    ws.text_pool_bytes = pool_cursor;
+    ws.text_pool_bytes = @intCast(pool_base + text_len);
     ws.pages_ocr_done += 1;
     if (ws.pages_ocr_done == ws.active.page_count) {
         ws.stage = .lang_glossary;
     }
 
-    return emitCheckpoint(ws, hooks);
+    ws.ckpt_dirty = true;
+    if (shouldCheckpointPage(ws, ws.pages_ocr_done)) {
+        emitCheckpoint(ws, hooks) catch |e| {
+            // Roll back page progress on transient checkpoint failure so resume retries cleanly.
+            ws.bubble_count = saved_bubbles;
+            ws.text_pool_bytes = saved_pool;
+            ws.pages_ocr_done = saved_pages_ocr;
+            ws.stage = saved_stage;
+            return e;
+        };
+    }
 }
 
 fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
@@ -597,7 +681,7 @@ fn runLangGlossaryStep(ws: *Workspace, hooks: *const Hooks) Error!void {
     }
 
     if (!loaded_existing) {
-        ws.glossary_tbl.reset(ws.resolved_lang, ws.active.sidecar_key.glossary_revision);
+        ws.glossary_tbl.reset(ws.resolved_lang, if (ws.active.sidecar_key.glossary_revision == 0) 1 else ws.active.sidecar_key.glossary_revision);
     }
 
     var added_terms: u32 = 0;
@@ -665,11 +749,23 @@ fn runTranslateFitPageStep(ws: *Workspace, hooks: *const Hooks) Error!void {
         return e;
     };
 
+    const saved_tr_done = ws.pages_translated_done;
+    const saved_stage = ws.stage;
     ws.pages_translated_done += 1;
     if (ws.pages_translated_done == ws.active.page_count) {
         ws.stage = .commit_sidecar;
     }
-    return emitCheckpoint(ws, hooks);
+    ws.ckpt_dirty = true;
+    if (shouldCheckpointPage(ws, ws.pages_translated_done)) {
+        emitCheckpoint(ws, hooks) catch |e| {
+            ws.pages_translated_done = saved_tr_done;
+            ws.stage = saved_stage;
+            ws.text_pool_bytes = saved_pool;
+            ws.line_break_count = saved_breaks;
+            resetPageFitFields(ws, page);
+            return e;
+        };
+    }
 }
 
 fn translateAndFitPageBubbles(
@@ -685,23 +781,28 @@ fn translateAndFitPageBubbles(
 
     var offset: usize = 0;
     while (offset < page.bubble_count) {
-        const count: usize = @min(batch_lim, @as(usize, page.bubble_count) - offset);
+        const max_count: usize = @min(batch_lim, @as(usize, page.bubble_count) - offset);
         var src_spans: [max_batch]Span = undefined;
         var eng_spans: [max_batch]Span = undefined;
         var masked_total: usize = 0;
 
-        var k: usize = 0;
-        while (k < count) : (k += 1) {
-            const b = ws.bubbles[@as(usize, page.first_bubble) + offset + k];
+        var count: usize = 0;
+        while (count < max_count) : (count += 1) {
+            const b = ws.bubbles[@as(usize, page.first_bubble) + offset + count];
             const src_utf8 = ws.text_pool[b.source_text_off..][0..b.source_text_len];
-            const masked = try ws.glossary_tbl.maskText(
+            const masked = ws.glossary_tbl.maskText(
                 src_utf8,
                 ws.stage_text_a[masked_total..],
-            );
-            ws.stage_plans[k] = masked.plan;
-            src_spans[k] = .{ .off = @intCast(masked_total), .len = @intCast(masked.masked_len) };
+            ) catch |e| {
+                // Shrink NMT batch dynamically instead of failing verbose pages (RA8FW-2139).
+                if (e == Error.InvalidSize and count > 0) break;
+                return e;
+            };
+            ws.stage_plans[count] = masked.plan;
+            src_spans[count] = .{ .off = @intCast(masked_total), .len = @intCast(masked.masked_len) };
             masked_total += masked.masked_len;
         }
+        var k: usize = 0;
 
         try batch_fn(
             hooks.ctx,
@@ -803,18 +904,36 @@ fn runCommitSidecarStep(ws: *Workspace, hooks: *const Hooks) Error!void {
         ws.glossary_buf[0..ws.glossary_len],
     );
 
-    if (hooks.vtable.save_checkpoint) |save_fn| {
-        try save_fn(hooks.ctx, &.{});
-    }
-
+    // Sidecar is durably committed: complete the chapter even if checkpoint-clear transiently fails (RA8FW-2138).
     ws.has_active = false;
+    ws.ckpt_dirty = false;
     ws.stage = .done;
     ws.state = .completed;
+    ws.last_error = null;
+
+    if (hooks.vtable.save_checkpoint) |save_fn| {
+        save_fn(hooks.ctx, &.{}) catch |e| {
+            ws.retry_clear_checkpoint = true;
+            ws.last_error = e;
+            return;
+        };
+        ws.retry_clear_checkpoint = false;
+    }
+}
+
+fn shouldCheckpointPage(ws: *const Workspace, done_count: u16) bool {
+    const interval = ws.policy.checkpoint_interval_pages;
+    if (interval <= 1) return true;
+    if (done_count == 1 or done_count >= ws.active.page_count) return true;
+    return (done_count % interval) == 0;
 }
 
 fn emitCheckpoint(ws: *Workspace, hooks: *const Hooks) Error!void {
     ws.checkpoint_seq +|= 1;
-    const save_fn = hooks.vtable.save_checkpoint orelse return;
+    const save_fn = hooks.vtable.save_checkpoint orelse {
+        ws.ckpt_dirty = false;
+        return;
+    };
     const len = try ckpt.serializeCheckpoint(.{
         .chapter = &ws.active,
         .stage = ws.stage,
@@ -829,7 +948,9 @@ fn emitCheckpoint(ws: *Workspace, hooks: *const Hooks) Error!void {
         .glossary_tsv = ws.glossary_buf[0..ws.glossary_len],
     }, &ws.io_buf);
 
-    return save_fn(hooks.ctx, ws.io_buf[0..len]);
+    try save_fn(hooks.ctx, ws.io_buf[0..len]);
+    ws.ckpt_dirty = false;
+    ws.retry_clear_checkpoint = false;
 }
 
 fn clearActiveChapter(ws: *Workspace) void {
@@ -845,6 +966,9 @@ fn clearActiveChapter(ws: *Workspace) void {
     ws.line_break_count = 0;
     ws.text_pool_bytes = 0;
     ws.glossary_len = 0;
+    ws.ckpt_dirty = false;
+    ws.elapsed_ms = 0;
+    ws.ewma_page_ms = 0;
 }
 
 fn buildStatus(ws: *const Workspace, state: State) Status {
@@ -864,6 +988,10 @@ fn statusSnapshot(
     last_error: ?Error,
 ) Status {
     const keep_ids = active_flag or state == .completed;
+    const total_steps: u64 = @as(u64, ws.active.page_count) * 2;
+    const done_steps: u64 = @as(u64, ws.pages_ocr_done) + @as(u64, ws.pages_translated_done);
+    const rem_steps: u64 = if (active_flag and total_steps > done_steps) total_steps - done_steps else 0;
+    const eta_ms: u64 = rem_steps *| @as(u64, ws.ewma_page_ms);
     return .{
         .active_title_id = if (keep_ids) ws.active.title_id else 0,
         .active_chapter_order = if (keep_ids) ws.active.chapter_order else 0,
@@ -878,6 +1006,9 @@ fn statusSnapshot(
         .pause_reason = pause_reason,
         .resolved_lang = ws.resolved_lang,
         .has_active = active_flag,
+        .elapsed_ms = ws.elapsed_ms,
+        .ewma_page_ms = ws.ewma_page_ms,
+        .eta_ms = eta_ms,
     };
 }
 

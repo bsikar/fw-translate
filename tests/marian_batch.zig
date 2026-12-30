@@ -516,13 +516,13 @@ fn refF64Ln(view: cont.TmntView, gs: usize, bs: usize, eps: f32, x: []f64) !void
     for (x) |xv| vs += (xv - mean) * (xv - mean);
     const inv = 1.0 / std.math.sqrt(vs / @as(f64, @floatFromInt(x.len)) + @as(f64, eps));
     for (x, 0..) |*xv, i| {
-        xv.* = (xv.* - mean) * inv * @as(f64, view.f32At(gr, i)) + @as(f64, view.f32At(br, i));
+        xv.* = (xv.* - mean) * inv * @as(f64, try view.f32At(gr, i)) + @as(f64, try view.f32At(br, i));
     }
 }
 
 fn refF64MatVec(view: cont.TmntView, ws: usize, bs_opt: ?usize, x: []const f64, out: []f64) !void {
     const wref = try view.tensorAt(ws);
-    const wi8 = view.i8Slice(wref);
+    const wi8 = try view.i8Slice(wref);
     var amax: f64 = 0.0;
     for (x) |xv| amax = @max(amax, @abs(xv));
     var xq: [64]i8 = @splat(0);
@@ -551,7 +551,7 @@ fn refF64MatVec(view: cont.TmntView, ws: usize, bs_opt: ?usize, x: []const f64, 
         var dot: i64 = 0;
         for (0..wref.cols) |c| dot += @as(i64, xq[c]) * @as(i64, wi8[r * wref.cols + c]);
         const corr = dot - @as(i64, wref.zero_point) * sum_q;
-        const bv: f64 = if (has_b) @as(f64, view.f32At(bref, r)) else 0.0;
+        const bv: f64 = if (has_b) @as(f64, try view.f32At(bref, r)) else 0.0;
         out[r] = bv + act_scale * @as(f64, wref.scale) * @as(f64, @floatFromInt(corr));
     }
 }
@@ -634,13 +634,13 @@ test "single-sequence SSRU + flag_zero_bos matches independent f64 reference" {
     const enc = try alloc.alloc(f64, src.len * d);
     defer alloc.free(enc);
     const emb_ref = try view.tensorAt(0);
-    const emb_w = view.i8Slice(emb_ref);
+    const emb_w = try view.i8Slice(emb_ref);
     const pos_ref = try view.tensorAt(1);
     const amp = std.math.sqrt(@as(f64, @floatFromInt(d)));
     for (src, 0..) |tok, pos| {
         for (0..d) |i| {
             const ef = @as(f64, @floatFromInt(@as(i16, emb_w[@as(usize, tok) * d + i]) - @as(i16, emb_ref.zero_point))) * @as(f64, emb_ref.scale);
-            enc[pos * d + i] = ef * amp + @as(f64, view.f32At(pos_ref, pos * d + i));
+            enc[pos * d + i] = ef * amp + @as(f64, try view.f32At(pos_ref, pos * d + i));
         }
     }
     const eb = cont.global_tensor_count;
@@ -665,7 +665,7 @@ test "single-sequence SSRU + flag_zero_bos matches independent f64 reference" {
     for (prefix, 0..) |tok, pos| {
         for (0..d) |i| {
             const ef: f64 = if (pos == 0) 0.0 else @as(f64, @floatFromInt(@as(i16, emb_w[@as(usize, tok) * d + i]) - @as(i16, emb_ref.zero_point))) * @as(f64, emb_ref.scale) * amp;
-            dec[pos * d + i] = ef + @as(f64, view.f32At(pos_ref, pos * d + i));
+            dec[pos * d + i] = ef + @as(f64, try view.f32At(pos_ref, pos * d + i));
         }
     }
     const dec0 = cont.global_tensor_count + cont.enc_layer_tensor_count;

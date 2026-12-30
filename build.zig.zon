@@ -10,8 +10,9 @@
         "build.zig",
         "build.zig.zon",
         "LICENSE",
+        "NOTICE",
+        "THIRD_PARTY_LICENSES.md",
         "README.md",
         "src",
-        "tests",
     },
 }

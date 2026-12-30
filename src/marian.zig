@@ -12,9 +12,13 @@ const util = @import("util.zig");
 
 pub const Error = err_mod.TranslateError;
 pub const TmntView = cont.TmntView;
+pub const TmntStreamView = cont.TmntStreamView;
+pub const StreamReader = cont.StreamReader;
 pub const MarianHeader = cont.MarianHeader;
 pub const MarianStats = cont.MarianStats;
 pub const TensorRef = cont.TensorRef;
+pub const open_fast = cont.open_fast;
+pub const open_verify_payload = cont.open_verify_payload;
 
 /// Partitioned aligned scratch capacities required for single-sequence inference.
 pub const WorkSizes = struct {
@@ -653,7 +657,7 @@ fn computeLogits(
     bytes_read: *u64,
 ) Error!void {
     const w_ref = try view.tensorAt(2);
-    const w_i8 = view.i8Slice(w_ref);
+    const w_i8 = try view.i8Slice(w_ref);
     const b_ref = try view.tensorAt(3);
     const vocab_size = w_ref.rows;
     ops.matVecI8(
@@ -671,7 +675,7 @@ fn computeLogits(
     if (b_ref.dtype == .f32) {
         var r: usize = 0;
         while (r < vocab_size) : (r += 1) {
-            out_logits[r] += view.f32At(b_ref, r);
+            out_logits[r] += try view.f32At(b_ref, r);
         }
         bytes_read.* += @as(u64, vocab_size) * @sizeOf(f32);
     }
@@ -684,26 +688,27 @@ fn greedyArgmaxLmHead(
     bytes_read: *u64,
 ) Error!u32 {
     const w_ref = try view.tensorAt(2);
-    const w_i8 = view.i8Slice(w_ref);
+    const w_i8 = try view.i8Slice(w_ref);
     const b_ref = try view.tensorAt(3);
     const has_bias = b_ref.dtype == .f32;
     const rows = w_ref.rows;
     const cols = w_ref.cols;
 
     const q_info = ops.quantizeActSym(dec_x[0..cols], q_tmp[0..cols]);
-    const combined_scale: f32 = q_info.scale * w_ref.scale;
     const zp_corr: i32 = @as(i32, w_ref.zero_point) *% q_info.sum_q;
 
     var best_id: usize = 0;
-    var best_score: f32 = 0.0;
+    var best_score: f32 = -std.math.inf(f32);
+    var has_best = false;
     var r: usize = 0;
     while (r < rows) : (r += 1) {
         const row_w = w_i8[r * cols .. (r + 1) * cols];
         const dot = ops.dotI8(q_tmp[0..cols], row_w);
         const corr_i32 = dot -% zp_corr;
-        const b_val: f32 = if (has_bias) view.f32At(b_ref, r) else 0.0;
-        const score = b_val + combined_scale * @as(f32, @floatFromInt(corr_i32));
-        if (r == 0 or score > best_score) {
+        const b_val: f32 = if (has_bias) try view.f32At(b_ref, r) else 0.0;
+        const score = ops.scaledMatmulAcc(b_val, q_info.scale, w_ref.scale, corr_i32);
+        if (std.math.isFinite(score) and (!has_best or score > best_score)) {
+            has_best = true;
             best_score = score;
             best_id = r;
         }
@@ -713,6 +718,66 @@ fn greedyArgmaxLmHead(
         bytes_read.* += @as(u64, rows) * @sizeOf(f32);
     }
     return @intCast(best_id);
+}
+
+/// Row-chunked streaming `matVecI8` reading quantized weights through a small caller-owned
+/// cache buffer (`row_cache_i8`, e.g., 64 KiB) from `TmntStreamView` (RA8FW-2506).
+pub fn streamMatVecI8(
+    stream: TmntStreamView,
+    w_slot: usize,
+    b_slot_opt: ?usize,
+    x_f32: []const f32,
+    q_tmp: []i8,
+    row_cache_i8: []i8,
+    io_tmp: []u8,
+    out_f32: []f32,
+    bytes_read: *u64,
+) Error!void {
+    const w_ref = try stream.tensorAt(w_slot);
+    if (w_ref.dtype != .i8) return Error.ValidationFailed;
+    const rows = w_ref.rows;
+    const cols = w_ref.cols;
+    if (x_f32.len < cols or q_tmp.len < cols or out_f32.len < rows) return Error.InvalidSize;
+    if (row_cache_i8.len < cols) return Error.InvalidSize;
+
+    const b_ref_opt: ?TensorRef = if (b_slot_opt) |bs| blk: {
+        const ref = try stream.tensorAt(bs);
+        if (ref.dtype == .none) break :blk null;
+        if (ref.dtype != .f32 or ref.rows * ref.cols != rows) return Error.ValidationFailed;
+        break :blk ref;
+    } else null;
+
+    const q_info = ops.quantizeActSym(x_f32[0..cols], q_tmp[0..cols]);
+    const zp_corr: i32 = @as(i32, w_ref.zero_point) *% q_info.sum_q;
+    const max_chunk_rows = row_cache_i8.len / cols;
+
+    var r: usize = 0;
+    while (r < rows) {
+        const take = @min(max_chunk_rows, rows - r);
+        const w_chunk = try stream.readI8Rows(w_ref, r, take, row_cache_i8);
+        var bias_chunk_buf: [64]f32 = undefined;
+        var bi: usize = 0;
+        while (bi < take) {
+            const b_take = @min(bias_chunk_buf.len, take - bi);
+            const has_b = b_ref_opt != null;
+            if (b_ref_opt) |b_ref| {
+                _ = try stream.readF32Slice(b_ref, r + bi, b_take, bias_chunk_buf[0..b_take], io_tmp);
+            }
+            var k: usize = 0;
+            while (k < b_take) : (k += 1) {
+                const local_r = bi + k;
+                const row_w = w_chunk[local_r * cols .. (local_r + 1) * cols];
+                const dot = ops.dotI8(q_tmp[0..cols], row_w);
+                const corr_i32 = dot -% zp_corr;
+                const b_val: f32 = if (has_b) bias_chunk_buf[k] else 0.0;
+                out_f32[r + local_r] = ops.scaledMatmulAcc(b_val, q_info.scale, w_ref.scale, corr_i32);
+            }
+            bi += b_take;
+        }
+        r += take;
+    }
+    bytes_read.* += @as(u64, rows) * @as(u64, cols);
+    if (b_ref_opt != null) bytes_read.* += @as(u64, rows) * @sizeOf(f32);
 }
 
 fn prepareBlockInput(
@@ -751,14 +816,14 @@ fn embedInto(
 ) Error!void {
     const d: usize = @intCast(view.header.d_model);
     const emb_ref = try view.tensorAt(0);
-    const emb_w = view.i8Slice(emb_ref);
+    const emb_w = try view.i8Slice(emb_ref);
     const pos_ref = try view.tensorAt(1);
     const scale_emb = (view.header.model_flags & cont.flag_scale_embed) != 0;
 
     if (pos_ref.dtype == .f32) {
         var i: usize = 0;
         while (i < d) : (i += 1) {
-            f32_tmp[i] = view.f32At(pos_ref, pos * d + i);
+            f32_tmp[i] = try view.f32At(pos_ref, pos * d + i);
         }
         ops.embedToken(
             tok_id,
@@ -800,7 +865,7 @@ fn embedZeroInto(
     if (pos_ref.dtype == .f32) {
         var i: usize = 0;
         while (i < d) : (i += 1) {
-            f32_tmp[i] = view.f32At(pos_ref, pos * d + i);
+            f32_tmp[i] = try view.f32At(pos_ref, pos * d + i);
         }
         ops.embedZeroToken(0, f32_tmp[0..d], d, out_vec, bytes_read);
     } else {
@@ -832,7 +897,7 @@ fn projectMatVecOptBias(
     bytes_read: *u64,
 ) Error!void {
     const w_ref = try view.tensorAt(w_slot);
-    const w_i8 = view.i8Slice(w_ref);
+    const w_i8 = try view.i8Slice(w_ref);
     const b_opt = if (b_slot_opt) |b_slot| try readF32Opt(view, b_slot, f32_tmp) else null;
     ops.matVecI8(
         x,
@@ -904,7 +969,7 @@ fn readF32Into(view: TmntView, ref: TensorRef, dst: []f32) Error!void {
     if (dst.len < elems) return Error.InvalidSize;
     var i: usize = 0;
     while (i < elems) : (i += 1) {
-        dst[i] = view.f32At(ref, i);
+        dst[i] = try view.f32At(ref, i);
     }
 }
 

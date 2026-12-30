@@ -107,7 +107,7 @@ header and all four section byte lengths.
 | `0x34` | `u32` | `ocr_model_version` | Non-zero OCR `.npub` model version. |
 | `0x38` | `u32` | `nmt_model_version` | Non-zero NMT model + tokenizer version. |
 | `0x3C` | `u32` | `glossary_revision` | Per-series glossary revision (`0` if unused). |
-| `0x40` | `u8` | `source_lang` | `0=unknown`, `1=korean`, `2=japanese`, `3=chinese`. |
+| `0x40` | `u8` | `source_lang` | `0=unknown`, `1=korean`, `2=japanese`, `3=chinese`, `4=chinese_trad`, `5=english`, `6=spanish`, `7=french`, `8=german`. |
 | `0x41` | `u8[3]` | `reserved0` | Must be zero (`{0, 0, 0}`). |
 | `0x44` | `u16` | `page_count` | Number of `PageEntry` records present (`pages_ocr_done` when `flag_in_progress` is set). |
 | `0x46` | `u16` | `total_page_count` | Finalized (`flags == 0`): must be `0`. In-progress (`flag_in_progress`): total chapter pages (`>= page_count`). |
@@ -116,15 +116,14 @@ header and all four section byte lengths.
 | `0x50` | `u32` | `text_pool_bytes` | Exact byte length of `text_pool`. |
 | `0x54` | `u16` | `pages_translated_done` | Finalized: `0`. In-progress: leading pages `[0..pages_translated_done)` translated & fitted (`<= page_count`, next page index for translation). |
 | `0x56` | `u8` | `resume_stage` | Finalized: `0`. In-progress: active stage (`1=detect_ocr`, `2=lang_glossary`, `3=translate_fit`, `4=commit_sidecar`). |
-| `0x57` | `u8` | `resume_meta` | Finalized: `0`. In-progress: bits `0..1`=`lang_hint`, bits `2..3`=`trigger`, bit `4`=`unread`, bits `5..7`=`0`. |
+| `0x57` | `u8` | `resume_meta` | Finalized: `0`. In-progress: bits `0..1`=`lang_hint[1:0]`, bits `2..3`=`trigger`, bit `4`=`unread`, bits `5..7`=`lang_hint[4:2]` (`0` for languages `0..3`). |
 | `0x58` | `u32` | `checkpoint_seq` | Finalized: `0`. In-progress: monotonic non-zero checkpoint sequence. |
 | `0x5C` | `u32` | `resume_trailer_bytes` | Finalized: `0`. In-progress: byte length of trailing resume payload (`[title_id:u32, chapter_order:u32, glossary_tsv:u8[]]`). |
 
 ### 3.2 `PageEntry` (12 bytes per page)
 
 Pages appear in strictly ascending `page_index` order matching `0 .. page_count - 1`
-or non-decreasing explicit chapter page numbers, and own contiguous
-half-open intervals of `bubble_table`.
+(`page[i].page_index == i`), and own contiguous half-open intervals of `bubble_table`.
 
 | Offset | Width | Field | Meaning and valid range |
 |--------|-------|-------|-------------------------|
@@ -158,7 +157,7 @@ duplicates.
 | `0x1C` | `u32` | `source_text_len` | Byte length of UTF-8 source text. |
 | `0x20` | `u32` | `english_text_off` | Byte offset into `text_pool` for UTF-8 English text. |
 | `0x24` | `u32` | `english_text_len` | Byte length of UTF-8 English text (`<= 65535` when `line_count > 0`). |
-| `0x28` | `u8` | `bubble_flags` | Bit `0`: glossary-matched term flag; bits `1..7` must be `0`. |
+| `0x28` | `u8` | `bubble_flags` | Bit `0`: glossary-matched term flag; bits `2..1`: `RegionKind` (`0=dialogue`, `1=narration`, `2=sfx`, `3=sign`); bits `3..7` must be `0`. |
 | `0x29` | `u8[3]` | `reserved` | Must be zero (`{0, 0, 0}`). |
 
 ### 3.4 `line_break_table` and `text_pool`

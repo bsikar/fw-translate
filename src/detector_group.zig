@@ -72,6 +72,11 @@ pub fn markFuriganaBoxes(
             if (c_minor >= m_minor) continue;
 
             if (m_vert and c_vert) {
+                // Japanese vertical furigana (ruby) sits strictly to the RIGHT of its base kanji column;
+                // never suppress short left-side dialogue lines (e.g. short Japanese interjections).
+                const cand_cx2: u32 = @as(u32, cand.x) * 2 + cand.w;
+                const main_cx2: u32 = @as(u32, main.x) * 2 + main.w;
+                if (cand_cx2 <= main_cx2) continue;
                 const max_gap = (m_minor * max_gap_pct + 99) / 100;
                 const x_gap = axisGap(cand.x, cand.w, main.x, main.w);
                 const y_ov = axisOverlap(cand.y, cand.h, main.y, main.h);

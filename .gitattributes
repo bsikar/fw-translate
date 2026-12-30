@@ -1,1 +1,7 @@
 * text=auto eol=lf
+*.i8 binary
+*.rgb binary
+*.tchr binary
+*.npub binary
+*.tmnt binary
+*.trn1 binary

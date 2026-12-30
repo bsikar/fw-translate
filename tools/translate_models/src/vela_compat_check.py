@@ -123,27 +123,30 @@ def _extract_cop1_stream(payload: bytes) -> tuple[bool, bytes | None, list[str]]
     off = _WORD_BYTES
     cmd_stream: bytes | None = None
     while off < len(payload):
+        if off + _WORD_BYTES > len(payload):
+            errors.append(f"truncated COP1 action header at offset {off}")
+            break
         action = payload[off]
         rsv = payload[off + 1]
         length_words = struct.unpack_from("<H", payload, off + 2)[0]
         off += _WORD_BYTES
         if rsv != 0:
             errors.append(f"non-zero COP1 reserved byte {rsv} at offset {off - _WORD_BYTES}")
+        end = off + length_words * _WORD_BYTES
+        if end > len(payload):
+            errors.append(f"COP1 action {action} payload exceeds bounds ({end} > {len(payload)})")
+            break
         if action == COP_ACTION_OPTIMIZER_CONFIG:
             if length_words != COP_OPTIMIZER_CONFIG_WORDS:
                 errors.append(f"unexpected optimizer config length {length_words}")
-            off += length_words * _WORD_BYTES
+            off = end
         elif action == COP_ACTION_COMMAND_STREAM:
-            end = off + length_words * _WORD_BYTES
-            if end > len(payload):
-                errors.append("command stream exceeds COP1 payload bounds")
-                break
             if cmd_stream is not None:
                 errors.append("multiple COP1 command streams present")
             cmd_stream = payload[off:end]
             off = end
         elif action == COP_ACTION_NOP:
-            off += length_words * _WORD_BYTES
+            off = end
         else:
             errors.append(f"unknown COP1 driver action {action}")
             break
@@ -196,11 +199,21 @@ def _decode_regions(
     regions: list[NpubRegion] = []
     errors: list[str] = []
     for i in range(region_count):
-        role, flags, size_bytes, data_off = struct.unpack_from(
-            "<4I", data, NPUB_HEADER_BYTES + i * NPUB_REGION_DESC_BYTES
-        )
+        desc_off = NPUB_HEADER_BYTES + i * NPUB_REGION_DESC_BYTES
+        if desc_off + NPUB_REGION_DESC_BYTES > len(data):
+            errors.append(f"region descriptor {i} truncated past buffer length {len(data)}")
+            break
+        role, flags, size_bytes, data_off = struct.unpack_from("<4I", data, desc_off)
         regions.append(NpubRegion(i, role, flags, size_bytes, data_off))
-        if (flags & NPUB_RFLAG_BAKED) != 0 and (
+        is_baked = (flags & NPUB_RFLAG_BAKED) != 0
+        is_alias = (flags & NPUB_RFLAG_ALIAS) != 0
+        if is_baked and is_alias:
+            errors.append(f"region {i} sets both BAKED and ALIAS flags")
+        if is_alias and data_off >= i:
+            errors.append(
+                f"alias region {i} target {data_off} must reference an earlier region (< {i})"
+            )
+        if is_baked and (
             data_off < table_end or data_off + size_bytes > total_bytes
         ):
             errors.append(
@@ -288,8 +301,23 @@ def check_npub_bytes(
         errors.append(f"FNV-1a mismatch: header=0x{expected_fnv:08x} actual=0x{actual_fnv:08x}")
 
     table_end = NPUB_HEADER_BYTES + region_count * NPUB_REGION_DESC_BYTES
-    if table_end > total_bytes:
+    if table_end > total_bytes or table_end > len(data):
         errors.append("region descriptor table exceeds total_bytes")
+        return NpubCheckReport(
+            path=path,
+            size_bytes=len(data),
+            version=version,
+            accel_macs=accel_macs,
+            fnv1a_ok=fnv_ok,
+            region_count=region_count,
+            regions=[],
+            cop1_found=False,
+            cmd_words=0,
+            has_stop=False,
+            sram_kib=sram_kib,
+            cpu_operators=cpu_operators,
+            errors=errors,
+        )
     if cmd_off < table_end or cmd_len == 0 or (cmd_off + cmd_len) > total_bytes:
         errors.append(f"cmd_stream out of bounds: off={cmd_off} len={cmd_len} total={total_bytes}")
         cmd_blob = b""

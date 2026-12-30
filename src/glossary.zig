@@ -16,10 +16,11 @@ const lang_mod = @import("lang.zig");
 pub const Error = err_mod.TranslateError;
 pub const Language = sidecar.Language;
 
-pub const max_entries: usize = 64;
-pub const max_pool_bytes: usize = 2048;
+pub const max_entries: usize = 256;
+pub const max_pool_bytes: usize = 16384;
 pub const max_plan_items: usize = 64;
 pub const max_candidates: usize = 128;
+pub const max_view_entries: usize = 2048;
 pub const placeholder_len: usize = 7; // "__G00__" .. "__G63__".
 
 /// Canonical honorific policy applied uniformly when substituting and restoring names.
@@ -42,8 +43,16 @@ pub const Honorific = enum(u8) {
     ko_oppa = 15,
     ko_noona = 16,
     ko_unnie = 17,
+    ja_shi = 18,
+    zh_ge = 19,
+    zh_jie = 20,
+    zh_shixiong = 21,
+    zh_shijie = 22,
+    zh_laoshi = 23,
+    zh_daren = 24,
+    zh_qianbei = 25,
 
-    /// Consistent ASCII suffix policy (keeps `-san`/`-nim` style suffixes).
+    /// Consistent ASCII suffix policy (keeps `-san`/`-nim`/`-shixiong` style suffixes).
     pub fn englishSuffix(self: Honorific) []const u8 {
         return switch (self) {
             .none => "",
@@ -54,6 +63,7 @@ pub const Honorific = enum(u8) {
             .ja_sensei => "-sensei",
             .ja_senpai => "-senpai",
             .ja_dono => "-dono",
+            .ja_shi => "-shi",
             .ko_nim => "-nim",
             .ko_ssi => "-ssi",
             .ko_gun => "-gun",
@@ -64,6 +74,13 @@ pub const Honorific = enum(u8) {
             .ko_oppa => "-oppa",
             .ko_noona => "-noona",
             .ko_unnie => "-unnie",
+            .zh_ge => "-ge",
+            .zh_jie => "-jie",
+            .zh_shixiong => "-shixiong",
+            .zh_shijie => "-shijie",
+            .zh_laoshi => "-laoshi",
+            .zh_daren => "-daren",
+            .zh_qianbei => "-qianbei",
         };
     }
 
@@ -87,6 +104,14 @@ pub const Honorific = enum(u8) {
             15 => .ko_oppa,
             16 => .ko_noona,
             17 => .ko_unnie,
+            18 => .ja_shi,
+            19 => .zh_ge,
+            20 => .zh_jie,
+            21 => .zh_shixiong,
+            22 => .zh_shijie,
+            23 => .zh_laoshi,
+            24 => .zh_daren,
+            25 => .zh_qianbei,
             else => null,
         };
     }
@@ -110,6 +135,20 @@ const honorific_patterns = [_]HonorificPattern{
     .{ .lang = .japanese, .raw = "\xe3\x81\x8f\xe3\x82\x93", .kind = .ja_kun },
     .{ .lang = .japanese, .raw = "\xe3\x81\xa9\xe3\x81\xae", .kind = .ja_dono },
     .{ .lang = .japanese, .raw = "\xe6\xa7\x98", .kind = .ja_sama },
+    .{ .lang = .japanese, .raw = "\xe5\x90\x9b", .kind = .ja_kun },
+    .{ .lang = .japanese, .raw = "\xe6\xae\xbf", .kind = .ja_dono },
+    .{ .lang = .japanese, .raw = "\xe6\xb0\x8f", .kind = .ja_shi },
+    .{ .lang = .chinese, .raw = "\xe5\xb8\x88\xe5\x85\x84", .kind = .zh_shixiong },
+    .{ .lang = .chinese, .raw = "\xe5\xb8\xab\xe5\x85\x84", .kind = .zh_shixiong },
+    .{ .lang = .chinese, .raw = "\xe5\xb8\x88\xe5\xa7\x90", .kind = .zh_shijie },
+    .{ .lang = .chinese, .raw = "\xe5\xb8\xab\xe5\xa7\x90", .kind = .zh_shijie },
+    .{ .lang = .chinese, .raw = "\xe8\x80\x81\xe5\xb8\x88", .kind = .zh_laoshi },
+    .{ .lang = .chinese, .raw = "\xe8\x80\x81\xe5\xb8\xab", .kind = .zh_laoshi },
+    .{ .lang = .chinese, .raw = "\xe5\xa4\xa7\xe4\xba\xba", .kind = .zh_daren },
+    .{ .lang = .chinese, .raw = "\xe5\x89\x8d\xe8\xbe\x88", .kind = .zh_qianbei },
+    .{ .lang = .chinese, .raw = "\xe5\x89\x8d\xe8\xbc\xa9", .kind = .zh_qianbei },
+    .{ .lang = .chinese, .raw = "\xe5\x93\xa5", .kind = .zh_ge },
+    .{ .lang = .chinese, .raw = "\xe5\xa7\x90", .kind = .zh_jie },
     .{ .lang = .korean, .raw = "\xec\x84\xa0\xec\x83\x9d\xeb\x8b\x98", .kind = .ko_seonsaengnim },
     .{ .lang = .korean, .raw = "\xec\x84\xa0\xeb\xb0\xb0", .kind = .ko_sunbae },
     .{ .lang = .korean, .raw = "\xec\x98\xa4\xeb\xb9\xa0", .kind = .ko_oppa },
@@ -220,6 +259,9 @@ pub const GlossaryView = struct {
         var entry_count: u16 = 0;
         var pool_bytes: usize = 0;
 
+        // 512-byte (4096-bit) double-hashed bloom filter avoids O(N^2) re-parsing on distinct keys
+        // while keeping stack usage tiny on Cortex-M85; exact verification runs only on bloom hits.
+        var bloom: [512]u8 = @splat(0);
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         var line_idx: usize = 0;
         while (lines.next()) |raw_line| : (line_idx += 1) {
@@ -229,18 +271,27 @@ pub const GlossaryView = struct {
                 try parseHeaderComment(line, &source_lang, &revision);
                 continue;
             }
+            if (entry_count >= max_view_entries) return Error.InvalidSize;
             const pair = try parseTsvEntryLine(line);
-            // Reject duplicate source keys without dynamic allocation.
-            var prev_lines = std.mem.splitScalar(u8, bytes, '\n');
-            var prev_idx: usize = 0;
-            while (prev_idx < line_idx) : (prev_idx += 1) {
-                const prev_raw = prev_lines.next() orelse break;
-                const prev_line = stripTrailingCr(prev_raw);
-                if (prev_line.len == 0 or prev_line[0] == '#') continue;
-                const prev_pair = try parseTsvEntryLine(prev_line);
-                if (std.mem.eql(u8, prev_pair.source, pair.source)) return Error.InvalidArg;
+            const h1 = fnv1aHash(pair.source, 0x811c9dc5);
+            const h2 = fnv1aHash(pair.source, 0x050c5d1f);
+            const b1: usize = h1 & 4095;
+            const b2: usize = h2 & 4095;
+            const hit1 = (bloom[b1 >> 3] & (@as(u8, 1) << @intCast(b1 & 7))) != 0;
+            const hit2 = (bloom[b2 >> 3] & (@as(u8, 1) << @intCast(b2 & 7))) != 0;
+            if (hit1 and hit2) {
+                var prev_lines = std.mem.splitScalar(u8, bytes, '\n');
+                var prev_idx: usize = 0;
+                while (prev_idx < line_idx) : (prev_idx += 1) {
+                    const prev_raw = prev_lines.next() orelse break;
+                    const prev_line = stripTrailingCr(prev_raw);
+                    if (prev_line.len == 0 or prev_line[0] == '#') continue;
+                    const tab = std.mem.indexOfScalar(u8, prev_line, '\t') orelse continue;
+                    if (std.mem.eql(u8, prev_line[0..tab], pair.source)) return Error.InvalidArg;
+                }
             }
-            if (entry_count == std.math.maxInt(u16)) return Error.InvalidSize;
+            bloom[b1 >> 3] |= @as(u8, 1) << @intCast(b1 & 7);
+            bloom[b2 >> 3] |= @as(u8, 1) << @intCast(b2 & 7);
             entry_count += 1;
             pool_bytes = std.math.add(usize, pool_bytes, pair.source.len + pair.english.len) catch
                 return Error.InvalidSize;
@@ -441,11 +492,27 @@ pub const GlossaryTable = struct {
     }
 
     noinline fn upsertAliased(self: *GlossaryTable, source_utf8: []const u8, english_utf8: []const u8) Error!void {
-        var src_copy: [max_pool_bytes]u8 = undefined;
-        var eng_copy: [max_pool_bytes]u8 = undefined;
-        @memcpy(src_copy[0..source_utf8.len], source_utf8);
-        @memcpy(eng_copy[0..english_utf8.len], english_utf8);
-        return self.upsertUnaliased(src_copy[0..source_utf8.len], eng_copy[0..english_utf8.len]);
+        const pair_len = std.math.add(usize, source_utf8.len, english_utf8.len) catch return Error.InvalidSize;
+        // Fast zero-stack path when free pool tail can stage the copy safely before compaction.
+        if (@as(usize, self.pool_used) + pair_len <= max_pool_bytes) {
+            const tmp_src_off: usize = self.pool_used;
+            const tmp_eng_off: usize = tmp_src_off + source_utf8.len;
+            @memcpy(self.pool[tmp_src_off..][0..source_utf8.len], source_utf8);
+            @memcpy(self.pool[tmp_eng_off..][0..english_utf8.len], english_utf8);
+            // Temporarily hold copies in unused pool tail while upsertUnaliased reads them before writing.
+            if (pair_len <= 512) {
+                var small: [512]u8 = undefined;
+                @memcpy(small[0..source_utf8.len], self.pool[tmp_src_off..][0..source_utf8.len]);
+                @memcpy(small[source_utf8.len..pair_len], self.pool[tmp_eng_off..][0..english_utf8.len]);
+                return self.upsertUnaliased(small[0..source_utf8.len], small[source_utf8.len..pair_len]);
+            }
+            return Error.InvalidSize;
+        }
+        if (pair_len > 512) return Error.InvalidSize;
+        var small: [512]u8 = undefined;
+        @memcpy(small[0..source_utf8.len], source_utf8);
+        @memcpy(small[source_utf8.len..pair_len], english_utf8);
+        return self.upsertUnaliased(small[0..source_utf8.len], small[source_utf8.len..pair_len]);
     }
 
     fn upsertUnaliased(self: *GlossaryTable, source_utf8: []const u8, english_utf8: []const u8) Error!void {
@@ -735,12 +802,22 @@ fn validateTsvField(field: []const u8) Error!void {
     }
 }
 
+fn fnv1aHash(bytes: []const u8, seed: u32) u32 {
+    var h: u32 = seed;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 0x01000193;
+    }
+    return h;
+}
+
 fn parseTsvEntryLine(line: []const u8) Error!EntryPair {
     const tab_pos = std.mem.indexOfScalar(u8, line, '\t') orelse return Error.InvalidArg;
     const src = line[0..tab_pos];
     const eng = line[tab_pos + 1 ..];
     if (src.len == 0 or eng.len == 0) return Error.InvalidArg;
     if (std.mem.indexOfScalar(u8, eng, '\t') != null) return Error.InvalidArg;
+    if (std.mem.indexOfScalar(u8, line, '\r') != null) return Error.InvalidArg;
     if (std.mem.indexOfScalar(u8, line, 0) != null) return Error.InvalidArg;
     return .{ .source = src, .english = eng };
 }
@@ -753,8 +830,18 @@ fn parseHeaderComment(line: []const u8, source_lang: *Language, revision: *u32) 
             source_lang.* = .korean;
         } else if (std.mem.eql(u8, val, "ja") or std.mem.eql(u8, val, "japanese")) {
             source_lang.* = .japanese;
-        } else if (std.mem.eql(u8, val, "zh") or std.mem.eql(u8, val, "chinese")) {
+        } else if (std.mem.eql(u8, val, "zh") or std.mem.eql(u8, val, "zh-hans") or std.mem.eql(u8, val, "chinese")) {
             source_lang.* = .chinese;
+        } else if (std.mem.eql(u8, val, "zh-hant") or std.mem.eql(u8, val, "zh_hant")) {
+            source_lang.* = .chinese_trad;
+        } else if (std.mem.eql(u8, val, "en") or std.mem.eql(u8, val, "english")) {
+            source_lang.* = .english;
+        } else if (std.mem.eql(u8, val, "es") or std.mem.eql(u8, val, "spanish")) {
+            source_lang.* = .spanish;
+        } else if (std.mem.eql(u8, val, "fr") or std.mem.eql(u8, val, "french")) {
+            source_lang.* = .french;
+        } else if (std.mem.eql(u8, val, "de") or std.mem.eql(u8, val, "german")) {
+            source_lang.* = .german;
         } else if (std.mem.eql(u8, val, "unknown")) {
             source_lang.* = .unknown;
         } else {
@@ -772,6 +859,11 @@ fn langCode(source_lang: Language) []const u8 {
         .korean => "ko",
         .japanese => "ja",
         .chinese => "zh",
+        .chinese_trad => "zh-hant",
+        .english => "en",
+        .spanish => "es",
+        .french => "fr",
+        .german => "de",
     };
 }
 
@@ -796,11 +888,11 @@ pub fn extractCandidates(
     bubble_texts: []const []const u8,
     out_candidates: []Candidate,
 ) Error!usize {
-    const raw_cap = max_candidates;
-    var stems: [raw_cap][]const u8 = undefined;
-    var counts: [raw_cap]u16 = @splat(0);
-    var saw_hon: [raw_cap]bool = @splat(false);
+    // Track unique stems directly in caller-supplied `out_candidates` (zero stack array!).
+    // If `out_candidates` fills with non-promoted 1-occurrence stems while more tokens arrive,
+    // fall back cleanly to checking overflow only when promoted candidates exceed `out_candidates.len`.
     var unique_count: usize = 0;
+    var overflow_promoted = false;
 
     for (bubble_texts) |text| {
         if (!std.unicode.utf8ValidateSlice(text)) return Error.InvalidArg;
@@ -814,22 +906,41 @@ pub fn extractCandidates(
             };
             cursor += token.consumed;
             if (existing.lookup(token.stem) != null) continue;
-            recordStem(&stems, &counts, &saw_hon, &unique_count, raw_cap, token.stem, token.has_honorific);
+
+            var found = false;
+            var idx: usize = 0;
+            while (idx < unique_count) : (idx += 1) {
+                if (std.mem.eql(u8, out_candidates[idx].stem_slice, token.stem)) {
+                    out_candidates[idx].occurrences +|= 1;
+                    if (token.has_honorific) out_candidates[idx].saw_honorific = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (unique_count < out_candidates.len and unique_count < max_candidates) {
+                    out_candidates[unique_count] = .{
+                        .stem_slice = token.stem,
+                        .occurrences = 1,
+                        .saw_honorific = token.has_honorific,
+                    };
+                    unique_count += 1;
+                } else if (token.has_honorific) {
+                    overflow_promoted = true;
+                }
+            }
         }
     }
 
     var written: usize = 0;
     var i: usize = 0;
     while (i < unique_count) : (i += 1) {
-        if (!saw_hon[i] and counts[i] < 2) continue;
-        if (written >= out_candidates.len) return Error.InvalidSize;
-        out_candidates[written] = .{
-            .stem_slice = stems[i],
-            .occurrences = counts[i],
-            .saw_honorific = saw_hon[i],
-        };
+        const c = out_candidates[i];
+        if (!c.saw_honorific and c.occurrences < 2) continue;
+        out_candidates[written] = c;
         written += 1;
     }
+    if (overflow_promoted and written >= out_candidates.len) return Error.InvalidSize;
     return written;
 }
 
@@ -911,30 +1022,6 @@ fn scanHangulOrHanCandidate(source_lang: Language, text: []const u8) ?ScannedTok
         .consumed = end,
         .has_honorific = false,
     };
-}
-
-fn recordStem(
-    stems: *[128][]const u8,
-    counts: *[128]u16,
-    saw_hon: *[128]bool,
-    unique_count: *usize,
-    cap: usize,
-    stem: []const u8,
-    has_hon: bool,
-) void {
-    var i: usize = 0;
-    while (i < unique_count.*) : (i += 1) {
-        if (std.mem.eql(u8, stems[i], stem)) {
-            counts[i] +|= 1;
-            if (has_hon) saw_hon[i] = true;
-            return;
-        }
-    }
-    if (unique_count.* >= cap) return;
-    stems[unique_count.*] = stem;
-    counts[unique_count.*] = 1;
-    saw_hon[unique_count.*] = has_hon;
-    unique_count.* += 1;
 }
 
 fn isKatakanaNameChar(cp: u21) bool {

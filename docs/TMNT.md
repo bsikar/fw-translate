@@ -41,30 +41,24 @@ directly with zero heap allocation, and exposes `TmntView.vocabView()` (returnin
 buffer. No descriptor table resorting, quantization scaling discovery, or protobuf decoding runs
 on target.
 
-@dot
-digraph tmnt_pipeline {
-  rankdir=LR;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10];
+```mermaid
+flowchart LR
+    subgraph Host["Host offline conversion (tools/marian_conv)"]
+        bin["Bergamot .bin (intgemm8 + model.yml)"]
+        spm["SentencePiece .spm (ModelProto)"]
+        lex["Lexical .s2t.bin (BinaryShortlist)"]
+        conv["marian_conv convert"]
+        bin --> conv
+        spm --> conv
+        lex --> conv
+    end
 
-  subgraph cluster_host {
-    label="Host offline conversion (tools/marian_conv)";
-    style=dashed;
-    bin [label="Bergamot .bin\n(intgemm8 + model.yml)", fillcolor="#eef3f8", color="#4a6b8a"];
-    spm [label="SentencePiece .spm\n(ModelProto)", fillcolor="#eef3f8", color="#4a6b8a"];
-    lex [label="Lexical .s2t.bin\n(BinaryShortlist)", fillcolor="#eef3f8", color="#4a6b8a"];
-    conv [label="marian_conv convert", fillcolor="#fbf0d9", color="#b8913f"];
-    bin -> conv;
-    spm -> conv;
-    lex -> conv;
-  }
+    tmnt["Unified TMNT (.tmnt): 84B hdr + descs + weights + embedded TVOC + embedded TSLT"]
+    rt["fw_translate: TmntView / TmntStreamView (zero alloc)"]
 
-  tmnt [label="Unified TMNT (.tmnt)\n84B hdr + descs + weights + embedded TVOC + embedded TSLT", fillcolor="#f4f8ee", color="#5b7a3d"];
-  rt [label="fw_translate\nTmntView.vocabView / shortlistView / marian (zero alloc)", fillcolor="#f7efe8", color="#8c5a2b"];
-
-  conv -> tmnt;
-  tmnt -> rt [label="encode / greedyDecode / batchDecode"];
-}
-@enddot
+    conv --> tmnt
+    tmnt -->|"encode / greedyDecode / batchDecode / streamMatVecI8"| rt
+```
 
 ---
 
@@ -82,9 +76,10 @@ in Python and `std.hash.Crc32` in Zig):
      and `TSLT` sections).
   2. With `payload_crc32` already stamped at `0x10` and `meta_crc32` (`0x0C`) zeroed, `meta_crc32`
      is computed over `[0 .. 84 + tensor_count * 24)`.
-  This lets fast startup paths call `marian.TmntView.open(bytes, 0)`
-  in microseconds on XIP flash, or pass `marian_container.open_verify_payload` to audit the
-  full weight + vocabulary + shortlist image.
+  This lets fast startup paths call `marian.TmntView.open(bytes, marian.open_fast)`
+  in microseconds on XIP flash, or pass `marian.open_verify_payload` once at load time to audit
+  the full weight + vocabulary + shortlist image. On SDRAM-constrained MCUs, `marian.TmntStreamView`
+  supports incremental `verifyPayloadCrc(io_tmp)` over a small caller-provided chunk buffer.
 
 ---
 
@@ -101,16 +96,16 @@ in Python and `std.hash.Crc32` in Zig):
 | `0x0C` | `u32` | `meta_crc32` | IEEE CRC-32 over `[0 .. dir_end)` with this field zeroed. |
 | `0x10` | `u32` | `payload_crc32` | IEEE CRC-32 over `[weights_off .. total_bytes)`. |
 | `0x14` | `u8` | `nmt_model` | Language/model ID (`1=ko-en`, `2=ja-en`, `3=zh-en`). |
-| `0x15` | `u8` | `num_heads` | Attention heads per block (`1..16`, `d_model % num_heads == 0`). |
-| `0x16` | `u8` | `num_enc_layers` | Transformer encoder block count (`1..16`). |
-| `0x17` | `u8` | `num_dec_layers` | Transformer decoder block count (`1..16`). |
+| `0x15` | `u8` | `num_heads` | Attention heads per block (`1..255`, `d_model % num_heads == 0`). |
+| `0x16` | `u8` | `num_enc_layers` | Transformer encoder block count (`1..32`). |
+| `0x17` | `u8` | `num_dec_layers` | Transformer decoder block count (`1..32`). |
 | `0x18` | `u16` | `d_model` | Model hidden dimension (`1..2048`). |
 | `0x1A` | `u16` | `d_ff` | Feed-forward inner dimension (`1..8192`). |
-| `0x1C` | `u16` | `max_seq_len` | Maximum sequence length (`1..1024`). |
+| `0x1C` | `u16` | `max_seq_len` | Maximum sequence length (`2..2048`). |
 | `0x1E` | `u16` | `reserved_hdr` | Must be `0`. |
-| `0x20` | `u32` | `vocab_size` | Vocabulary size (`<= 262144`). |
+| `0x20` | `u32` | `vocab_size` | Vocabulary size (`1..262144`). |
 | `0x24` | `u32` | `unk_id` | `<unk>` token ID (`< vocab_size`). |
-| `0x28` | `u32` | `bos_id` | Initial step-0 target ID (`< vocab_size`, `0` when `zero_bos` set). |
+| `0x28` | `u32` | `bos_id` | Initial step-0 target ID (`< vocab_size`; must satisfy `bos_id != eos_id` unless `flag_zero_bos` is set). |
 | `0x2C` | `u32` | `eos_id` | End-of-sequence token ID (`< vocab_size`). |
 | `0x30` | `u32` | `pad_id` | Padding token ID (`< vocab_size`). |
 | `0x34` | `f32` | `ln_eps` | LayerNorm epsilon (`1e-6` for Marian/Bergamot, finite `> 0`). |
@@ -144,7 +139,7 @@ Each of the `tensor_count` descriptors at `0x54 + slot * 24` has fixed layout:
 | `0x04` | `u32` | `byte_size` | Exact element payload size (`rows * cols` for `i8`, `rows * cols * 4` for `f32`). |
 | `0x08` | `u32` | `rows` | First matrix dimension (or element count for 1D vector). |
 | `0x0C` | `u32` | `cols` | Second matrix dimension (`1` for 1D vector). |
-| `0x10` | `f32` | `scale` | Dequantization multiplier (`1.0 / quantMult` for `intgemm8`, finite `> 0`). |
+| `0x10` | `f32` | `scale` | Dequantization multiplier (`1.0 / quantMult` for `intgemm8`, finite `> 0` and `<= 1.0e18`). |
 | `0x14` | `u8` | `dtype` | `0 = none` (optional omitted), `1 = i8`, `2 = f32`. |
 | `0x15` | `i8` | `zero_point` | Affine `int8` zero point (`0` for symmetric Bergamot `intgemm8`). |
 | `0x16` | `u8[2]` | `reserved` | Must be `[0, 0]`. |
@@ -222,11 +217,30 @@ Total `TSLT` length is strictly `16 + (vocab_size + 1 + total_entries) * 4` byte
 `marian_container.zig` and `vocab.zig` reject malformed containers before reading weights or returning success:
 
 1. Exact header magic, version `1`, reserved zeros, and `total_bytes == buffer.len`.
-2. Non-zero finite `ln_eps` and descriptor scales, `offset % 4 == 0`, and non-overlapping payload bounds inside `[weights_off .. weights_off + weights_bytes)`.
-3. Expected slot count matching `num_enc_layers`, `num_dec_layers`, and `flag_decoder_ssru`.
+2. Non-zero finite `ln_eps` and descriptor scales (`0 < scale <= 1.0e18`), `offset % 4 == 0`, `shortlist_off % 4 == 0`, and payload bounds inside `[weights_off .. weights_off + weights_bytes)` (note: when `flag_tied_embed` is set, slot `2` (`lm_head_w`) aliases slot `0` (`embed_w`) at the same offset).
+3. Expected slot count matching `num_enc_layers` (`1..32`), `num_dec_layers` (`1..32`), and `flag_decoder_ssru`, paired presence for optional final LayerNorm pairs `(4, 5)` and `(6, 7)`, and `bos_id != eos_id` whenever `flag_zero_bos` is clear.
 4. `TSLT` `first_k <= vocab_size`, monotonic `row_offsets`, and all `target_ids < vocab_size`.
-5. `TVOC` valid UTF-8 on all non-unused pieces, uppercase `<0xHH>` syntax on `byte` pieces, `unk_id` piece kind `unknown`, strict ascending `(utf8, id)` order on `sorted_index`, and (when embedded via `TmntView.vocabView()`) `TVOC.vocab_size == TMNT.vocab_size` with non-overlapping `vocab`/`shortlist` spans.
+5. `TVOC` valid UTF-8 on all non-unused pieces, uppercase `<0xHH>` syntax on `byte` pieces, `unk_id` piece kind `unknown`, strict ascending `(utf8, id)` order on `sorted_index`, and (when embedded via `TmntView.vocabView()`) matching `vocab_size`, `unk_id`, `eos_id`, and non-`none_id` `bos_id`/`pad_id` with non-overlapping `vocab`/`shortlist` spans.
 6. CRC-32 match (`TVOC` unconditionally; `TMNT` `meta_crc32` always, `payload_crc32` when `open_verify_payload` is set).
+
+---
+
+## 6.1 Paged Weight Streaming & Embedded Memory Budget (`TmntStreamView`)
+
+Real Bergamot v2.1 `base-memory` `.tmnt` containers (`d_model=384, d_ff=1536, enc=6, dec=4, vocab=64000`)
+occupy **~54-55 MiB** on disk/OSPI (`weights + TVOC + TSLT`), which exceeds typical Cortex-M85 SDRAM
+staging buffers (2-4 MiB) or 32 MiB NOR partitions.
+
+- **Weight streaming:** Use `marian.TmntStreamView.open(reader, meta_buf)` (`meta_buf` holds only the
+  84 B header + `tensor_count * 24` B directory, ~4.6 KiB for 188 tensors) together with
+  `marian.streamMatVecI8(...)` to stream quantized `int8` rows through a small caller-owned cache
+  (e.g. 64-256 KiB DMA/SD buffer) directly from SD/OSPI storage instead of mapping all 55 MiB in RAM.
+- **Activation workspace sizing:** `marian.planWorkspace(hdr, max_src, max_tgt)` computes exact peak
+  activation scratch. For `d_model=384, d_ff=1536, num_dec=4, max_src=128, max_tgt=128`:
+  - SSRU decoder (`flag_decoder_ssru`): **~2.41 MiB**
+  - Standard attention decoder: **~3.90 MiB**
+  Embedded integrators should lease >= 4 MiB of SDRAM activation scratch (or reduce `max_src`/`max_tgt`)
+  rather than assuming a 2 MiB fixed buffer.
 
 ---
 
@@ -237,14 +251,18 @@ Converting the pinned Mozilla Bergamot v2.1 `ko-en` (`base-memory`, `MPL-2.0`) m
 embedding both the `TVOC` vocabulary (`0x38`/`0x3C`) and `TSLT` shortlist (`0x40`/`0x44`)
 (pass `--emit-standalone-sidecars` only if standalone `.tvoc`/`.tslt` debug copies are needed).
 
-Reference component payload sizes and wire headers (from the pinned v2.1 `ko-en` assets;
-the `TMNT` sample header below shows `vocab_off = vocab_bytes = 0` from a pre-embedding build,
-whereas unified `marian_conv convert` populates `0x38`/`0x3C` with the embedded `TVOC` span
-and shifts `shortlist_off` to `align_up4(vocab_off + vocab_bytes)`):
+Reference component payload sizes and wire headers from the pinned v2.1 `ko-en` assets.
+Note that the three SHA-256 digests below come from the historical pre-consolidation build
+(before `TVOC` was embedded at `0x38`/`0x3C`, so the sample `TMNT` header shows
+`vocab_off = vocab_bytes = 0`). Current unified `marian_conv convert` appends `TVOC` immediately
+at `weights_off + weights_bytes` (`44,322,292`), pads to 4-byte alignment (`+3 B`), and shifts
+`shortlist_off` to `align_up4(vocab_off + vocab_bytes) = 45,941,984`, giving a unified `koen.tmnt`
+size of `54,303,464` bytes (~`51.8 MiB`) and updated `meta_crc32`/`payload_crc32`/SHA-256 digests:
 
-- Weights + `TSLT` (pre-embedding `TMNT`): `52,683,772` bytes (`sha256: 7d786ad4f6104ddb8dcf47d46d5b5f52b91f747d4d2182c1413bb8ca950e980a`)
+- Pre-embedding `TMNT` (weights + `TSLT`, `vocab_off = 0`): `52,683,772` bytes (`sha256: 7d786ad4f6104ddb8dcf47d46d5b5f52b91f747d4d2182c1413bb8ca950e980a`)
 - `TVOC` component payload: `1,619,689` bytes (`sha256: ce935c631412dcb92a51edfff6507a52ae962a5f5da2aaa35e17200db9debf07`)
 - `TSLT` component payload: `8,361,480` bytes (`sha256: 6e5e0e83affb924b2ecedb03bbd59032026305c3707e37eab129d46a0dd5a85c`)
+- Unified `koen.tmnt` (`weights + TVOC + 3B pad + TSLT`): `54,303,464` bytes (~`51.8 MiB`)
 
 Hexdump of the serialized section headers:
 

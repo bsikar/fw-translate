@@ -707,3 +707,59 @@ test "chapter_job cancel propagates checkpoint clear failure and records last_er
     try std.testing.expectEqual(job.State.idle, st.state);
     try std.testing.expectEqual(@as(?job.Error, job.Error.InvalidState), st.last_error);
 }
+
+fn mockEnospcSaveCheckpoint(_: *anyopaque, ckpt_bytes: []const u8) job.Error!void {
+    if (ckpt_bytes.len > 0) return job.Error.NoSpace;
+}
+
+test "chapter_job post-commit checkpoint clear failure completes chapter and ENOSPC pauses resumable (RA8FW-2138, 2518)" {
+    const work_bytes = job.requiredWorkBytes();
+    const work = try std.testing.allocator.alloc(u8, work_bytes);
+    defer std.testing.allocator.free(work);
+
+    var surf = try gfx.Surface.init(std.testing.allocator, 320, 240, 0xFFFFFF);
+    defer surf.deinit(std.testing.allocator);
+    const paint = runSurfaceOverlayPaint(&surf);
+
+    // 1. Post-commit checkpoint-clear failure must still complete chapter (not wedge .failed / .translating).
+    var ctx = MockCtx{};
+    const hooks_fail_clear = job.Hooks{
+        .ctx = &ctx,
+        .vtable = &mock_fail_clear_vtable,
+        .paint = &paint,
+    };
+    const pol = job.Policy{ .checkpoint_interval_pages = 4 };
+    try job.init(work, &pol);
+    const ch = testChapterSpec(101, 1, true, 2);
+    try job.enqueue(work, &ch);
+    const env = job.EnvState{ .battery_pct = 90, .step_elapsed_ms = 50 };
+    var completed = false;
+    var guard: usize = 0;
+    while (guard < 32) : (guard += 1) {
+        const st = try job.step(work, &env, &hooks_fail_clear);
+        if (st.state == .completed) {
+            completed = true;
+            try std.testing.expectEqual(false, st.has_active);
+            break;
+        }
+    }
+    try std.testing.expect(completed);
+    try std.testing.expectEqual(job.ChapterState.none, try job.queryChapter(work, 101, 1));
+
+    // 2. Transient NoSpace on checkpoint write pauses resumable (.paused_low_space) rather than wedging .failed.
+    const enospc_vt = job.Hooks.VTable{
+        .ocr_page = mockOcrPage,
+        .translate_batch = mockTranslateBatch,
+        .save_checkpoint = mockEnospcSaveCheckpoint,
+        .commit_chapter = mockCommitChapter,
+    };
+    const hooks_enospc = job.Hooks{ .ctx = &ctx, .vtable = &enospc_vt, .paint = &paint };
+    try job.init(work, &pol);
+    const ch2 = testChapterSpec(102, 1, true, 2);
+    try job.enqueue(work, &ch2);
+    const st_pause = try job.step(work, &env, &hooks_enospc);
+    try std.testing.expectEqual(job.State.paused_low_space, st_pause.state);
+    try std.testing.expectEqual(job.PauseReason.low_storage, st_pause.pause_reason);
+    try std.testing.expectEqual(job.ChapterState.paused, try job.queryChapter(work, 102, 1));
+    try std.testing.expectEqual(@as(u16, 0), st_pause.pages_ocr_done);
+}

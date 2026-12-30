@@ -109,9 +109,14 @@ pub const BatchMem = struct {
     beam_hist: []u32,
     hist_scratch: []u32,
     finished_toks: []u32,
+    best_toks: []u32,
+    best_scores: []f32,
     q_tmp_batch: []i8,
     kv_parent: []u8,
     trace_buf: []u8,
+    has_best: []u8,
+    slots: []SlotState,
+    lanes: []LaneRef,
 };
 
 /// Active queue-slot execution state for in-flight sequences and beams.
@@ -131,10 +136,10 @@ pub const SlotState = struct {
     prev_lanes: [max_beam]u8 = .{ 0, 0, 0, 0 },
 };
 
-/// Pair identifying one active beam hypothesis within one active batch slot.
+/// Compact pair identifying one active beam hypothesis within one active batch slot.
 pub const LaneRef = struct {
-    slot: usize,
-    beam: usize,
+    slot: u8,
+    beam: u8,
 };
 
 /// Compute required scratch workspace dimensions and total bytes with overflow checks.
@@ -199,24 +204,32 @@ pub fn planBatchWork(view: TmntView, cfg: MarianBatchCfg) Error!BatchPlan {
     tf32 = try checkedAdd(tf32, try checkedAdd(max_lanes, max_dim));
     tf32 = try checkedAdd(tf32, try checkedAdd(d_model, @max(max_src, max_tgt)));
     tf32 = try checkedAdd(tf32, try checkedMul(max_lanes, cand_cap));
+    tf32 = try checkedAdd(tf32, max_lanes); // best_scores
 
     const tu32 = try checkedAdd(
         try checkedMul(batch_size, max_sl_cap),
         try checkedAdd(
             try checkedMul(max_lanes, max_tgt),
-            try checkedAdd(try checkedMul(beam_k, max_tgt), try checkedMul(batch_size, max_tgt)),
+            try checkedAdd(
+                try checkedMul(beam_k, max_tgt),
+                try checkedAdd(try checkedMul(batch_size, max_tgt), max_lanes), // + best_toks
+            ),
         ),
     );
     const ti32 = max_lanes;
     const ti8 = try checkedMul(max_lanes, max_dim);
-    const tu8 = try checkedAdd(try checkedMul(max_lanes, max_tgt), max_tgt);
+    const tu8 = try checkedAdd(try checkedAdd(try checkedMul(max_lanes, max_tgt), max_tgt), max_lanes);
 
-    var total_bytes: usize = 16;
+    const slots_bytes = try checkedMul(batch_size, @sizeOf(SlotState));
+    const lanes_bytes = try checkedMul(max_lanes, @sizeOf(LaneRef));
+    var total_bytes: usize = @alignOf(SlotState) + 16;
+    total_bytes = try checkedAdd(total_bytes, slots_bytes);
     total_bytes = try checkedAdd(total_bytes, try checkedMul(tf32, 4));
     total_bytes = try checkedAdd(total_bytes, try checkedMul(tu32, 4));
     total_bytes = try checkedAdd(total_bytes, try checkedMul(ti32, 4));
     total_bytes = try checkedAdd(total_bytes, ti8);
     total_bytes = try checkedAdd(total_bytes, tu8);
+    total_bytes = try checkedAdd(total_bytes, lanes_bytes);
 
     return .{
         .batch_size = batch_size,
@@ -252,16 +265,27 @@ pub fn planBatchWork(view: TmntView, cfg: MarianBatchCfg) Error!BatchPlan {
 pub fn bindBatchMem(work_buf: []u8, plan: BatchPlan) Error!BatchMem {
     if (work_buf.len < plan.total_bytes) return Error.InvalidSize;
     const base_addr = @intFromPtr(work_buf.ptr);
-    const aligned_addr = (base_addr + 3) & ~@as(usize, 3);
-    const skip = aligned_addr - base_addr;
-    const words32 = plan.total_f32 + plan.total_u32 + plan.total_i32;
-    const needed_end = skip + words32 * 4 + plan.total_i8 + plan.total_u8;
-    if (work_buf.len < needed_end) return Error.InvalidSize;
+    const slot_align = @alignOf(SlotState);
+    const aligned_slot_addr = (base_addr + slot_align - 1) & ~@as(usize, slot_align - 1);
+    const slot_off = aligned_slot_addr - base_addr;
+    const slots_bytes = plan.batch_size * @sizeOf(SlotState);
+    const f32_off_raw = slot_off + slots_bytes;
+    const skip = (f32_off_raw + 3) & ~@as(usize, 3);
 
-    const u32_off = skip + plan.total_f32 * @sizeOf(f32);
-    const i32_off = u32_off + plan.total_u32 * @sizeOf(u32);
-    const i8_off = i32_off + plan.total_i32 * @sizeOf(i32);
+    const f32_bytes = plan.total_f32 * 4;
+    const u32_bytes = plan.total_u32 * 4;
+    const i32_bytes = plan.total_i32 * 4;
+    const u32_off = skip + f32_bytes;
+    const i32_off = u32_off + u32_bytes;
+    const i8_off = i32_off + i32_bytes;
     const u8_off = i8_off + plan.total_i8;
+    const lanes_off = u8_off + plan.total_u8;
+    const lanes_bytes = plan.max_lanes * @sizeOf(LaneRef);
+    const end_off = lanes_off + lanes_bytes;
+    if (end_off > work_buf.len) return Error.InvalidSize;
+
+    const s_bytes: []align(@alignOf(SlotState)) u8 = @alignCast(work_buf[slot_off .. slot_off + slots_bytes]);
+    const slots_slice: []SlotState = std.mem.bytesAsSlice(SlotState, s_bytes);
     const f_bytes: []align(@alignOf(f32)) u8 = @alignCast(work_buf[skip..u32_off]);
     const f_pool: []f32 = std.mem.bytesAsSlice(f32, f_bytes);
     const u_bytes: []align(@alignOf(u32)) u8 = @alignCast(work_buf[u32_off..i32_off]);
@@ -269,7 +293,12 @@ pub fn bindBatchMem(work_buf: []u8, plan: BatchPlan) Error!BatchMem {
     const i_bytes: []align(@alignOf(i32)) u8 = @alignCast(work_buf[i32_off..i8_off]);
     const i_pool: []i32 = std.mem.bytesAsSlice(i32, i_bytes);
     const i8_pool: []i8 = std.mem.bytesAsSlice(i8, work_buf[i8_off..u8_off]);
+    const lanes_bytes_slice: []align(@alignOf(LaneRef)) u8 = @alignCast(work_buf[lanes_off..end_off]);
+    const lanes_slice: []LaneRef = std.mem.bytesAsSlice(LaneRef, lanes_bytes_slice);
+
     const kv_u8_len = plan.max_lanes * plan.max_tgt;
+    const trace_off = u8_off + kv_u8_len;
+    const has_best_off = trace_off + plan.max_tgt;
 
     var fc: usize = 0;
     var uc: usize = 0;
@@ -298,14 +327,19 @@ pub fn bindBatchMem(work_buf: []u8, plan: BatchPlan) Error!BatchMem {
         .f32_tmp_b = takeSlice(f32, f_pool, &fc, plan.d_model),
         .attn_scores = takeSlice(f32, f_pool, &fc, @max(plan.max_src, plan.max_tgt)),
         .beam_logits = takeSlice(f32, f_pool, &fc, plan.max_lanes * plan.cand_cap),
+        .best_scores = takeSlice(f32, f_pool, &fc, plan.max_lanes),
         .bat_zp_corrs = i_pool,
         .shortlist_ids = takeSlice(u32, u_pool, &uc, plan.batch_size * plan.max_sl_cap),
         .beam_hist = takeSlice(u32, u_pool, &uc, plan.max_lanes * plan.max_tgt),
         .hist_scratch = takeSlice(u32, u_pool, &uc, plan.beam_k * plan.max_tgt),
         .finished_toks = takeSlice(u32, u_pool, &uc, plan.batch_size * plan.max_tgt),
+        .best_toks = takeSlice(u32, u_pool, &uc, plan.max_lanes),
         .q_tmp_batch = i8_pool,
         .kv_parent = work_buf[u8_off .. u8_off + kv_u8_len],
-        .trace_buf = work_buf[u8_off + kv_u8_len .. u8_off + plan.total_u8],
+        .trace_buf = work_buf[trace_off .. trace_off + plan.max_tgt],
+        .has_best = work_buf[has_best_off .. has_best_off + plan.max_lanes],
+        .slots = slots_slice,
+        .lanes = lanes_slice,
     };
 }
 

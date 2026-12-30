@@ -51,6 +51,8 @@ fn fontMetrics(size: u8) struct { char_w: u32, height: u32 } {
         7 => .{ .char_w = 40, .height = 81 },
         8 => .{ .char_w = 70, .height = 141 },
         9 => .{ .char_w = 16, .height = 32 },
+        11 => .{ .char_w = 12, .height = 24 },
+        12 => .{ .char_w = 10, .height = 20 },
         else => .{ .char_w = 8, .height = 16 },
     };
 }

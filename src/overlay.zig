@@ -94,6 +94,8 @@ pub const TextSize = enum(u8) {
     clock_120 = 8,
     ui_26 = 9,
     ui_30 = 10,
+    ui_20 = 11,
+    ui_16 = 12,
 };
 
 /// Pixel format for overlay rendering.
@@ -199,6 +201,8 @@ const candidate_sizes = [_]TextSize{
     .size_1,
     .ui_30,
     .ui_26,
+    .ui_20,
+    .ui_16,
 };
 
 /// Validate a bubble geometry descriptor cleanly before reading or drawing.
@@ -401,8 +405,23 @@ fn sortRungsDescending(rungs: []FontRung) void {
     }
 }
 
+/// Return valid UTF-8 scalar byte length at `off`, strictly clamped to `bytes.len - off`
+/// so truncated trailing multi-byte sequences never index out of bounds (RA8FW-2552).
 fn scalarLen(bytes: []const u8, off: usize) usize {
-    return std.unicode.utf8ByteSequenceLength(bytes[off]) catch 1;
+    if (off >= bytes.len) return 0;
+    const raw_len = std.unicode.utf8ByteSequenceLength(bytes[off]) catch return 1;
+    return @min(raw_len, bytes.len - off);
+}
+
+fn isCjkBreakable(bytes: []const u8, off: usize) bool {
+    const sl = scalarLen(bytes, off);
+    if (sl < 3 or off + sl > bytes.len) return false;
+    const cp = std.unicode.utf8Decode(bytes[off .. off + sl]) catch return false;
+    return (cp >= 0x3000 and cp <= 0x30FF) or // CJK Punctuation, Hiragana, Katakana
+        (cp >= 0x3400 and cp <= 0x9FFF) or // CJK Unified Ideographs
+        (cp >= 0xAC00 and cp <= 0xD7AF) or // Hangul Syllables
+        (cp >= 0xF900 and cp <= 0xFAFF) or // CJK Compatibility Ideographs
+        (cp >= 0xFF00 and cp <= 0xFFEF); // Fullwidth forms
 }
 
 fn trimLineWhitespace(slice: []const u8) []const u8 {
@@ -465,8 +484,15 @@ fn tryWrapRung(
         }
 
         const word_start = off;
-        while (off < text.len and text[off] != ' ' and text[off] != '\t' and text[off] != '\r' and text[off] != '\n') {
-            off += scalarLen(text, off);
+        if (isCjkBreakable(text, off)) {
+            off = @min(text.len, off + scalarLen(text, off));
+        } else {
+            while (off < text.len and text[off] != ' ' and text[off] != '\t' and text[off] != '\r' and text[off] != '\n') {
+                if (off > word_start and isCjkBreakable(text, off)) break;
+                const sl = scalarLen(text, off);
+                if (sl == 0) break;
+                off = @min(text.len, off + sl);
+            }
         }
         const word = text[word_start..off];
         const word_w = measureSpan(paint, rung, style.face, style.weight, word).w;
@@ -500,10 +526,12 @@ fn tryWrapRung(
             var seg_w: u32 = 0;
             while (seg_end < off) {
                 const sl = scalarLen(text, seg_end);
-                const gw = measureSpan(paint, rung, style.face, style.weight, text[seg_end .. seg_end + sl]).w;
+                if (sl == 0) break;
+                const end_c = @min(off, seg_end + sl);
+                const gw = measureSpan(paint, rung, style.face, style.weight, text[seg_end..end_c]).w;
                 if (seg_end > pos and seg_w +| gw > safe_w) break;
                 seg_w +|= gw;
-                seg_end += sl;
+                seg_end = end_c;
             }
             trial.max_width = @intCast(@min(@max(@as(u32, trial.max_width), seg_w), std.math.maxInt(u16)));
             if (seg_end == off) {

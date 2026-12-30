@@ -144,8 +144,8 @@ test "fitText selects largest fitting font across wide, medium, and tall-narrow 
         narrow_text,
         &breaks,
     );
-    try std.testing.expectEqual(@as(u16, 16), narrow.font_size_px);
-    try std.testing.expectEqual(overlay.TextSize.default, narrow.size_enum);
+    try std.testing.expectEqual(@as(u16, 24), narrow.font_size_px);
+    try std.testing.expectEqual(overlay.TextSize.ui_20, narrow.size_enum);
     try std.testing.expect(narrow.line_count >= 4);
     try std.testing.expectEqual(@as(u8, 0), narrow.fit_flags);
     try std.testing.expectEqual(@as(u16, narrow_text.len), breaks[narrow.line_count - 1]);
@@ -442,4 +442,25 @@ test "fitText clipped >max_lines preserves final break == text.len for renderBub
     try std.testing.expect((fit.fit_flags & overlay.fit_flag_clipped) != 0);
     try std.testing.expectEqual(@as(u16, long_text.len), breaks[fit.line_count - 1]);
     _ = try overlay.renderBubble(&paint, tiny, style, fit.font_size_px, &long_text, breaks[0..fit.line_count]);
+}
+
+test "overlay fitText wraps CJK without spaces and rejects truncated trailing UTF-8 cleanly (RA8FW-2552)" {
+    var surf = try gfx.Surface.init(std.testing.allocator, 240, 240, 0xFFFFFF);
+    defer surf.deinit(std.testing.allocator);
+    const paint = gfx.paintTable(gfx.Surface, &surf, &gfx.Capabilities.desktop_argb8888);
+    const style = overlay.Style{};
+    var breaks: [overlay.max_lines]u16 = undefined;
+
+    // Truncated trailing 3-byte UTF-8 sequence must fail validation cleanly without OOB panic.
+    const truncated_utf8 = [_]u8{ 'H', 'i', ' ', 0xE3, 0x81 };
+    try std.testing.expectError(
+        error.ValidationFailed,
+        overlay.fitText(&paint, .{ .x = 0, .y = 0, .w = 120, .h = 120 }, style, &truncated_utf8, &breaks),
+    );
+
+    // CJK text without ASCII spaces wraps cleanly at scalar boundaries.
+    const cjk = "\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf\xe4\xb8\x96\xe7\x95\x8c\xe3\x81\x93\xe3\x82\x8c\xe3\x81\xaf\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88\xe3\x81\xa7\xe3\x81\x99";
+    const fit = try overlay.fitText(&paint, .{ .x = 0, .y = 0, .w = 100, .h = 160 }, style, cjk, &breaks);
+    try std.testing.expect(fit.line_count >= 2);
+    try std.testing.expectEqual(@as(u16, cjk.len), breaks[fit.line_count - 1]);
 }

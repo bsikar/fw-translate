@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Brighton Sikarskie
 .{
     .name = .marian_zig_runner,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0x1c7daf032904a3e3,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
@@ -11,6 +11,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "LICENSE",
         "src",
         "tests",
     },

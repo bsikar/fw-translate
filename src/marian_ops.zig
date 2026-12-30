@@ -91,6 +91,22 @@ pub fn quantizeActSym(x: []const f32, out_q: []i8) struct { scale: f32, sum_q: i
     return .{ .scale = scale, .sum_q = sum_q };
 }
 
+/// Overflow-safe `bias + act_scale * w_scale * corr_i32` computed in `f64`.
+/// Never produces `NaN` from `+inf * 0.0` when `corr_i32 == 0` and clamps extreme
+/// magnitudes to finite `[-floatMax(f32), +floatMax(f32)]`.
+pub inline fn scaledMatmulAcc(bias: f32, act_scale: f32, w_scale: f32, corr_i32: i32) f32 {
+    const safe_bias: f64 = if (std.math.isFinite(bias)) @as(f64, bias) else 0.0;
+    if (corr_i32 == 0) return @floatCast(safe_bias);
+    const a_sc: f64 = if (std.math.isFinite(act_scale)) @as(f64, act_scale) else 0.0;
+    const w_sc: f64 = if (std.math.isFinite(w_scale)) @as(f64, w_scale) else 0.0;
+    const sum: f64 = safe_bias + (a_sc * w_sc) * @as(f64, @floatFromInt(corr_i32));
+    if (std.math.isNan(sum)) return @floatCast(safe_bias);
+    const max_f32: f64 = @as(f64, std.math.floatMax(f32));
+    if (sum >= max_f32) return std.math.floatMax(f32);
+    if (sum <= -max_f32) return -std.math.floatMax(f32);
+    return @floatCast(sum);
+}
+
 /// Quantized linear projection `out[r] = bias[r] + dot(x, W[r, :])` reading `i8`
 /// weights sequentially in place from external memory and accounting exact bytes read.
 pub fn matVecI8(
@@ -106,7 +122,6 @@ pub fn matVecI8(
     bytes_read: *u64,
 ) void {
     const q_info = quantizeActSym(x_f32[0..cols], scratch_q[0..cols]);
-    const combined_scale: f32 = q_info.scale * w_scale;
     const zp_corr: i32 = @as(i32, w_zp) *% q_info.sum_q;
 
     var r: usize = 0;
@@ -115,7 +130,7 @@ pub fn matVecI8(
         const dot = dotI8(scratch_q[0..cols], row_w);
         const corr_i32 = dot -% zp_corr;
         const b_val: f32 = if (bias_opt) |b| b[r] else 0.0;
-        out_f32[r] = b_val + combined_scale * @as(f32, @floatFromInt(corr_i32));
+        out_f32[r] = scaledMatmulAcc(b_val, q_info.scale, w_scale, corr_i32);
     }
     bytes_read.* += @as(u64, rows) * @as(u64, cols);
     if (bias_opt != null) {
@@ -146,7 +161,7 @@ pub fn matVecI8Batch(
             x_batch[b * cols .. (b + 1) * cols],
             scratch_q_batch[b * cols .. (b + 1) * cols],
         );
-        scratch_scales[b] = q_info.scale * w_scale;
+        scratch_scales[b] = q_info.scale;
         scratch_zp_corrs[b] = @as(i32, w_zp) *% q_info.sum_q;
     }
 
@@ -158,7 +173,7 @@ pub fn matVecI8Batch(
         while (b < batch_count) : (b += 1) {
             const dot = dotI8(scratch_q_batch[b * cols .. (b + 1) * cols], row_w);
             const corr_i32 = dot -% scratch_zp_corrs[b];
-            out_batch[b * rows + r] = b_val + scratch_scales[b] * @as(f32, @floatFromInt(corr_i32));
+            out_batch[b * rows + r] = scaledMatmulAcc(b_val, scratch_scales[b], w_scale, corr_i32);
         }
     }
 
@@ -182,7 +197,6 @@ pub fn matVecI8Indexed(
     bytes_read: *u64,
 ) void {
     const q_info = quantizeActSym(x_f32[0..cols], scratch_q[0..cols]);
-    const combined_scale: f32 = q_info.scale * w_scale;
     const zp_corr: i32 = @as(i32, w_zp) *% q_info.sum_q;
 
     for (row_ids, 0..) |row_idx, out_idx| {
@@ -191,7 +205,7 @@ pub fn matVecI8Indexed(
         const dot = dotI8(scratch_q[0..cols], row_w);
         const corr_i32 = dot -% zp_corr;
         const b_val: f32 = if (bias_opt) |b| b[r] else 0.0;
-        out_f32[out_idx] = b_val + combined_scale * @as(f32, @floatFromInt(corr_i32));
+        out_f32[out_idx] = scaledMatmulAcc(b_val, q_info.scale, w_scale, corr_i32);
     }
     bytes_read.* += @as(u64, row_ids.len) * @as(u64, cols);
     if (bias_opt != null) {
@@ -200,6 +214,8 @@ pub fn matVecI8Indexed(
 }
 
 /// Standard Transformer LayerNorm across a `[d_model]` vector.
+/// Computes mean, centered differences, variance, and inverse std strictly in `f64`
+/// while sanitizing any upstream `NaN`/non-finite inputs so hidden states never poison.
 pub fn layerNorm(
     x: []f32,
     gamma: []const f32,
@@ -210,21 +226,36 @@ pub fn layerNorm(
     if (x.len == 0) return;
     const d: f64 = @floatFromInt(x.len);
     var sum: f64 = 0.0;
-    for (x) |v| {
-        sum += @as(f64, v);
+    for (x) |*v| {
+        if (!std.math.isFinite(v.*)) v.* = 0.0;
+        sum += @as(f64, v.*);
     }
-    const mean: f32 = @floatCast(sum / d);
+    const mean_f64: f64 = sum / d;
 
     var var_sum: f64 = 0.0;
     for (x) |v| {
-        const diff = @as(f64, v - mean);
+        const diff: f64 = @as(f64, v) - mean_f64;
         var_sum += diff * diff;
     }
-    const variance: f32 = @floatCast(var_sum / d);
-    const inv_std: f32 = 1.0 / sqrtF32(variance + eps);
+    const safe_eps: f64 = if (std.math.isFinite(eps) and eps > 0.0) @as(f64, eps) else 1.0e-5;
+    const variance_f64: f64 = var_sum / d + safe_eps;
+    const std_f64: f64 = sqrtF64(variance_f64);
+    const inv_std_f64: f64 = if (std.math.isFinite(std_f64) and std_f64 > 0.0) 1.0 / std_f64 else 0.0;
 
+    const max_f32: f64 = @as(f64, std.math.floatMax(f32));
     for (x, 0..) |*v, i| {
-        v.* = (v.* - mean) * inv_std * gamma[i] + beta[i];
+        const g: f64 = if (std.math.isFinite(gamma[i])) @as(f64, gamma[i]) else 0.0;
+        const b: f64 = if (std.math.isFinite(beta[i])) @as(f64, beta[i]) else 0.0;
+        const res: f64 = (@as(f64, v.*) - mean_f64) * inv_std_f64 * g + b;
+        if (!std.math.isFinite(res)) {
+            v.* = 0.0;
+        } else if (res > max_f32) {
+            v.* = std.math.floatMax(f32);
+        } else if (res < -max_f32) {
+            v.* = -std.math.floatMax(f32);
+        } else {
+            v.* = @floatCast(res);
+        }
     }
     bytes_read.* += @as(u64, x.len) * 2 * @sizeOf(f32);
 }
@@ -274,10 +305,14 @@ pub fn softmaxInPlace(scores: []f32) void {
     }
 }
 
-/// In-place ReLU activation (`max(0, x)`).
+/// In-place ReLU activation (`max(0, x)`), clamping `NaN`/`-Inf` to `0.0` and `+Inf` to finite max.
 pub fn reluInPlace(x: []f32) void {
     for (x) |*v| {
-        if (v.* < 0.0) v.* = 0.0;
+        if (std.math.isNan(v.*) or v.* < 0.0) {
+            v.* = 0.0;
+        } else if (std.math.isPositiveInf(v.*)) {
+            v.* = std.math.floatMax(f32);
+        }
     }
 }
 
@@ -360,6 +395,29 @@ pub fn embedZeroToken(
         }
         out_vec[i] = pval;
     }
+}
+
+/// Pure IEEE-754 `f64` `sqrt(x)` for `x >= 0.0` avoiding external `libm` calls.
+pub fn sqrtF64(x_in: f64) f64 {
+    if (!std.math.isFinite(x_in)) return if (std.math.isNan(x_in) or x_in < 0.0) 0.0 else x_in;
+    if (x_in <= 0.0) return 0.0;
+    var x = x_in;
+    var scale: f64 = 1.0;
+    var bits: u64 = @bitCast(x);
+    if (((bits >> 52) & 0x7FF) == 0) {
+        x *= 18014398509481984.0; // 2^54 normalizes subnormal f64 values.
+        scale = 1.0 / 134217728.0; // 2^-27 restores exact magnitude.
+        bits = @bitCast(x);
+    }
+    const guess_bits: u64 = 0x1FF7_A3BE_A91D_9B1B +% (bits >> 1);
+    var y: f64 = @bitCast(guess_bits);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    return y * scale;
 }
 
 /// Pure IEEE-754 `sqrt(x)` for `x >= 0.0` avoiding external `libm` calls.
