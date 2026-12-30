@@ -1,6 +1,6 @@
 # Third-Party Licenses and Provenance
 
-First-party code and author-original corpora in `bsikar/fw-translate` are
+code and author-original corpora in `bsikar/fw-translate` are
 licensed under the MIT License (see [LICENSE](LICENSE)).
 
 This repository also redistributes compact derivative test fixtures generated

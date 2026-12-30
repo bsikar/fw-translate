@@ -55,7 +55,7 @@ python3 tools/translate_models/src/build_translate_models.py --build det ko zh j
   100.0% NPU offload inside the compiled `.npub` graphs). Image preprocessing
   (`ocr_preprocess.preprocessCropRotateToI8`), DB post-processing/furigana
   suppression (`detector_post.postProcessI8`), and CTC greedy decoding
-  (`ctc_decode.decodeI8`) are handled explicitly in pure Zig by `fw_translate`.
+  (`ctc_decode.decodeI8`) are handled explicitly in Zig by `fw_translate`.
 - **Vocabulary pruning:**
   - `ko`: KS X 1001 Hangul syllables (`2,446` total classes incl. blank/ASCII/punct/space) -> embedded in `fw_translate_ko.npub` (host golden `generated/ko_charset.tchr`).
   - `zh`: GB2312 + Big5 Level-1 Hanzi (`5,100` total classes) -> embedded in `fw_translate_zh.npub` (host golden `generated/zh_charset.tchr`).

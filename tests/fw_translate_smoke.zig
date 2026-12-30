@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Pure-Zig smoke test for the `fw_translate` public module surface.
+//! Zig smoke test for the `fw_translate` public module surface.
 
 const std = @import("std");
 const fw_translate = @import("fw_translate");

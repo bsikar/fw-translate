@@ -53,7 +53,7 @@ class QatSummary:
 
 
 def fake_quant_tensor_pure(values: list[float], bits: int = 8) -> tuple[list[float], float]:
-    """Pure-Python symmetric per-tensor fake quantization (for dep-free tests)."""
+    """Python symmetric per-tensor fake quantization (for dep-free tests)."""
     if not values:
         return [], 1.0
     qmax = (1 << (bits - 1)) - 1

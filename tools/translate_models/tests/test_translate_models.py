@@ -134,7 +134,7 @@ class TranslateModelsTest(unittest.TestCase):
             self._check_true(cond=spec.preprocess.height > 0, msg="height must be positive")
 
     def test_q16_preprocess_and_ccw90_rotation(self) -> None:
-        """Pure-Python Q16 crop+ccw_90+quantize matches half-pixel Zig geometry."""
+        """Python Q16 crop+ccw_90+quantize matches half-pixel Zig geometry."""
         src = bytes([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
         spec = PreprocessSpec(
             width=2,
@@ -172,7 +172,7 @@ def _expect(condition: bool, message: str) -> None:
 
 
 class TestVelaCompatAndQatHelpers(unittest.TestCase):
-    """Tests for `vela_compat_check.py` and pure-Python `qat_finetune.py` helpers."""
+    """Tests for `vela_compat_check.py` and Python `qat_finetune.py` helpers."""
 
     @staticmethod
     def _build_synthetic_npub(
@@ -260,7 +260,7 @@ class TestVelaCompatAndQatHelpers(unittest.TestCase):
             extract_tchr_from_npub(base_npub)
 
     def test_qat_fake_quant_tensor_pure_clamps_and_scales(self) -> None:
-        """Pure-Python symmetric INT8 fake quantization preserves scale and endpoints."""
+        """Python symmetric INT8 fake quantization preserves scale and endpoints."""
         q, scale = fake_quant_tensor_pure([-12.7, 0.0, 6.35, 12.7], bits=8)
         _expect(abs(scale - 0.1) < _SCALE_TOL, f"scale mismatch: {scale}")
         _expect(abs(q[0] - (-12.7)) < _QUANT_TOL, f"q[0] mismatch: {q[0]}")

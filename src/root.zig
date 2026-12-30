@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Public surface of `fw_translate` -- pure-Zig, zero-heap, freestanding
+//! Public surface of `fw_translate` -- Zig, zero-heap, freestanding
 //! offline manga/comic translation runtime (`ja`/`zh`/`ko` -> `en`).
 
 pub const err = @import("err.zig");
