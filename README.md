@@ -57,6 +57,8 @@ python3 tools/translate_models/src/build_translate_models.py --check
 pytest tools/marian_conv/tests/test_marian_conv.py
 ```
 
+Part of the [RA8 ecosystem](https://github.com/search?q=user%3Absikar+topic%3Ara8&type=repositories).
+
 ## License
 
 First-party code and evaluation corpora are licensed under MIT ([`LICENSE`](LICENSE)). Derivative test fixtures incorporate Apache-2.0, MPL-2.0, and OFL-1.1 assets; see [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) and [`NOTICE`](NOTICE).
