@@ -433,7 +433,21 @@ pub fn buildNmtCase(
     const pos_count = tmnt_max_seq;
     const embed_w_i8 = try allocator.alloc(i8, vocab_size * tmnt_d_model);
     defer allocator.free(embed_w_i8);
-    @memset(embed_w_i8, 0);
+    // Give every token a deterministic non-zero embedding (strong perturbation on `<unk>`=0 so
+    // OCR corruptions propagate through encoder/cross-attention into NMT logits, RA8FW-2148).
+    for (0..vocab_size) |v| {
+        const w_row = embed_w_i8[v * tmnt_d_model ..][0..tmnt_d_model];
+        if (v == 0) {
+            for (0..tmnt_d_model) |col| {
+                w_row[col] = if (walshSign(15, col) > 0.0) @as(i8, 96) else @as(i8, -96);
+            }
+        } else {
+            const pat = (v % 14) + 1;
+            for (0..tmnt_d_model) |col| {
+                w_row[col] = if (walshSign(pat, col) > 0.0) @as(i8, 4) else @as(i8, -4);
+            }
+        }
+    }
 
     // Walsh rows 1..15 carry zero-mean orthonormal positional directions in [-1.0, +1.0] * 0.25.
     const pos_f32 = try allocator.alloc(f32, pos_count * tmnt_d_model);
@@ -512,25 +526,33 @@ pub fn buildNmtCase(
     specs[3] = .{ .dtype = @backingInt(marian_cont.DType.f32), .rows = @intCast(vocab_size), .cols = 1, .f32_vals = lm_b_f32 };
 
     const zero_mat_i8: [tmnt_d_model * tmnt_d_model]i8 = @splat(0);
+    // Scaled-identity projection matrix so encoder source states couple through cross-attention
+    // into decoder hidden states with non-zero weights (RA8FW-2148).
+    var diag_mat_i8: [tmnt_d_model * tmnt_d_model]i8 = @splat(0);
+    for (0..tmnt_d_model) |d| {
+        diag_mat_i8[d * tmnt_d_model + d] = 16;
+    }
     const one_ln: [tmnt_d_model]f32 = @splat(1.0);
     const zero_ln: [tmnt_d_model]f32 = @splat(0.0);
 
-    // Encoder layer slots 8..23 (all zero projections, identity LayerNorm).
+    // Encoder layer slots 8..23 (non-zero V/O projections, identity LayerNorm).
     for (0..4) |p| {
-        specs[8 + p * 2] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
+        const vals: []const i8 = if (p >= 2) &diag_mat_i8 else &zero_mat_i8;
+        specs[8 + p * 2] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.005, .i8_vals = vals };
     }
     specs[16] = .{ .dtype = @backingInt(marian_cont.DType.f32), .rows = tmnt_d_model, .cols = 1, .f32_vals = &one_ln };
     specs[17] = .{ .dtype = @backingInt(marian_cont.DType.f32), .rows = tmnt_d_model, .cols = 1, .f32_vals = &zero_ln };
-    specs[18] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_ff, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
-    specs[20] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_ff, .scale = 0.02, .i8_vals = &zero_mat_i8 };
+    specs[18] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_ff, .cols = tmnt_d_model, .scale = 0.005, .i8_vals = &zero_mat_i8 };
+    specs[20] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_ff, .scale = 0.005, .i8_vals = &zero_mat_i8 };
     specs[22] = specs[16];
     specs[23] = specs[17];
 
-    // Decoder layer slots 24..49 (self, cross, ffn).
+    // Decoder layer slots 24..49 (self, cross with non-zero V/O coupling, ffn).
     for (0..2) |blk| {
         const b = 24 + blk * 10;
         for (0..4) |p| {
-            specs[b + p * 2] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.02, .i8_vals = &zero_mat_i8 };
+            const vals: []const i8 = if (blk == 1 and p >= 2) &diag_mat_i8 else &zero_mat_i8;
+            specs[b + p * 2] = .{ .dtype = @backingInt(marian_cont.DType.i8), .rows = tmnt_d_model, .cols = tmnt_d_model, .scale = 0.005, .i8_vals = vals };
         }
         specs[b + 8] = specs[16];
         specs[b + 9] = specs[17];

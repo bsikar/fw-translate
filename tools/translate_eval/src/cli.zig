@@ -295,6 +295,18 @@ fn runEmulatorTarget(
     defer allocator.free(run_res.stdout);
     defer allocator.free(run_res.stderr);
 
+    const exited_ok = switch (run_res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!exited_ok) {
+        try err.print(
+            "{s}: emulator '{s}' exited abnormally ({any})\n{s}\n",
+            .{ tool, emu_bin, run_res.term, run_res.stderr },
+        );
+        return null;
+    }
+
     out_bench.target_trace = bench.extractBenchFromLog(allocator, run_res.stdout) catch null;
     out_bench.emu_report = (bench.parseEmuReportFromLog(allocator, run_res.stdout) catch null) orelse
         (bench.parseEmuReportFromLog(allocator, run_res.stderr) catch null);

@@ -1,0 +1,46 @@
+fw_translate
+Copyright (c) 2026 Brighton Sikarskie
+
+This product includes derivative test fixtures generated from third-party
+models, dictionaries, and fonts under their respective open-source licenses.
+Full license texts appear in THIRD_PARTY_LICENSES.md.
+
+1. Apache License, Version 2.0 Derivatives & Modification Notices (Apache-2.0 s4(a)-(b))
+   - tools/translate_models/generated/ko_charset.tchr
+     Derived from monkt/paddleocr-onnx (ko_monkt_dict.txt, Apache-2.0).
+     Modified: pruned to KS X 1001 Hangul syllables + printable ASCII/punctuation
+     and re-encoded into the binary TCHR v1 container format by
+     tools/translate_models/src/build_translate_models.py.
+   - tools/translate_models/generated/zh_charset.tchr
+     Derived from PaddleOCR release/2.7 (ppocr_keys_v1.txt, Apache-2.0).
+     Modified: pruned to GB2312 Level-1 + Big5 Level-1 Hanzi + punctuation
+     and re-encoded into the binary TCHR v1 container format.
+   - tools/translate_models/generated/ja_charset.tchr
+     Derived from PaddleOCR release/2.7 (japan_dict.txt, Apache-2.0).
+     Modified: pruned to JIS X 0208 Level-1 Kanji + Kana + punctuation
+     and re-encoded into the binary TCHR v1 container format.
+   - tools/translate_models/generated/goldens/*.i8
+     Quantized INT8 reference inference output tensors generated from
+     Apache-2.0 upstream ONNX checkpoints:
+       * SWHL/RapidOCR ch_ppocr_mobile_v2.0_det_infer.onnx (Apache-2.0)
+       * monkt/paddleocr-onnx ko_monkt_rec.onnx (Apache-2.0)
+       * SWHL/RapidOCR ch_PP-OCRv4_rec_infer.onnx (Apache-2.0)
+       * tobiichioriguchi/japan_PP-OCRv3_mobile_rec_onnx inference.onnx (Apache-2.0)
+     Modified: converted to NHWC INT8 TFLite (with vertical Japanese adaptation
+     for ja), evaluated on synthetic inputs, and dumped as raw int8 arrays.
+   - tools/translate_models/generated/translate_model_goldens.zig
+     Generated Zig module embedding the above .tchr, .i8, and .rgb fixtures.
+
+2. Mozilla Public License, Version 2.0 Derivatives
+   - tools/marian_conv/goldens/koen_reference_golden.json
+   - tools/marian_conv/goldens/jaen_reference_golden.json
+   - tools/marian_conv/goldens/zhen_reference_golden.json
+     Quantized greedy decode token IDs and step logit reference hashes derived
+     from Mozilla Bergamot / Firefox Translations v2.1 models (MPL-2.0,
+     https://github.com/mozilla/firefox-translations-models).
+
+3. SIL Open Font License, Version 1.1 Provenance
+   - tools/translate_models/generated/goldens/*.rgb
+     Synthetic grayscale/RGB bitmap test crops rendered using Google
+     Noto Sans CJK ({JP,KR,SC,TC}-Regular.otf, SIL OFL-1.1). No font
+     software files are redistributed in this repository.

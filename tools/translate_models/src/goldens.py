@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brighton Sikarskie
 """Deterministic Q16 OCR preprocessing reference, evaluation metrics, and golden emitter."""
 
 from __future__ import annotations

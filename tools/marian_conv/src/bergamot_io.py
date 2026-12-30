@@ -386,6 +386,13 @@ def parse_bergamot_shortlist(raw: bytes, expect_vocab: int | None = None) -> Ber
     if int(row_offs[0]) != 0 or int(row_offs[-1]) != num_trgs:
         msg = "corrupt Bergamot shortlist offset bounds"
         raise ValueError(msg)
+    if np.any(row_offs[1:] < row_offs[:-1]):
+        msg = "non-monotonic Bergamot shortlist row_offsets"
+        raise ValueError(msg)
+    vocab_lim = expect_vocab if expect_vocab is not None else (num_offs - 1)
+    if num_trgs > 0 and int(np.max(trg_ids)) >= vocab_lim:
+        msg = f"Bergamot shortlist target_id {int(np.max(trg_ids))} >= vocab_size {vocab_lim}"
+        raise ValueError(msg)
     return BergamotShortlist(
         first_k=int(first_k),
         best_k=int(best_k),

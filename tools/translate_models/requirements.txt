@@ -1,0 +1,13 @@
+# Cross-platform CPU defaults for tools/translate_models (Linux/macOS/Windows).
+# For Windows RTX 5070 CUDA 12.8 acceleration, use requirements-rtx5070.txt instead.
+numpy==2.2.4
+pillow>=10.4.0,<12.0.0
+pytest==8.3.5
+onnx>=1.16.0
+onnxruntime>=1.19.0
+tensorflow>=2.18.0
+tf-keras>=2.18.0
+torch>=2.5.0
+torchvision>=0.20.0
+ethos-u-vela==5.1.0
+sentencepiece>=0.2.0

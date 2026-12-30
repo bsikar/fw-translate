@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brighton Sikarskie
 """TCHR CTC character-table codec and deterministic script-pruning filters."""
 
 from __future__ import annotations
@@ -156,7 +158,7 @@ def decode_tchr(data: bytes) -> TchrTable:
     """Validate and decode a serialized `TCHR` binary container.
 
     Args:
-        data: Serialized bytes matching `fw_translate_ctc.h` `TCHR` format.
+        data: Serialized bytes matching `src/ctc_decode.zig` `TCHR` format.
 
     Returns:
         Decoded `TchrTable` after validating magic, bounds, offsets, UTF-8, and CRC-32.
@@ -254,10 +256,43 @@ def keep_set_korean() -> set[str]:
     return keep
 
 
+# High-frequency manga/fantasy/action JIS X 0208 Level-2 kanji beyond Level-1 (RA8FW-2440).
+_MANGA_EXTRA_KANJI = (
+    "\u5486\u54ee\u6bb2\u6ec5\u7149\u7344\u65ac\u546a\u7729\u6688\u75c9\u6523"
+    "\u5632\u7b11\u615f\u6144\u8e8d\u8e74\u545f\u5598\u54ac\u63b4\u6bb4\u6c61"
+    "\u7259\u8ecc\u9b42\u9b44\u90aa\u9b54\u5996\u7363\u72c2\u6bc0\u7815\u88c2"
+    "\u713c\u707c\u51cd\u96f7\u9583\u77ac\u5239\u90a3\u51a5\u5e7d\u95c7\u6697"
+    "\u554f\u7b54\u5606\u606f\u5410\u547c\u5438\u6012\u618e\u6068\u61a4\u6168"
+    "\u6ce3\u6d99\u54fd\u553e\u8210\u565b\u5642\u5636\u558a\u55a7\u5629\u55f7"
+    "\u7738\u77b3\u7768\u7761\u7791\u77a5\u77aa\u775b\u986b\u9802\u9810\u9858"
+    "\u5203\u5263\u69cd\u76fe\u93a7\u515c\u7bad\u5f13\u9283\u5f3e\u70ae\u7206"
+    "\u6bba\u622e\u5c60\u5265\u5263\u5272\u523a\u8cab\u7a7f\u5d29\u58ca\u5815"
+    "\u523b\u5370\u7d0b\u7ae0\u795e\u4ecf\u8056\u7f6a\u7f70\u5951\u7d04\u8a93"
+    "\u59eb\u5deb\u5973\u5a18\u59c9\u59b9\u5144\u5f1f\u7236\u6bcd\u7956\u5e2b"
+    "\u5f92\u4f8d\u5fcd\u76d7\u8cca\u9a0e\u58eb\u50ad\u5175\u738b\u7687\u5e1d"
+    "\u9f8d\u7adc\u9cf3\u51f0\u864e\u72fc\u9df9\u9db4\u86c7\u8718\u86db\u8702"
+)
+
+
 def keep_set_japanese() -> set[str]:
     """Build JIS X 0208 ku 1..5 (punct/kana) + ku 16..47 (Level-1 kanji) keep set."""
     keep = _ascii_printable()
     for ku in (*range(1, 6), *range(16, 48)):
+        b1 = 0xA0 + ku
+        for ten in range(1, 95):
+            try:
+                keep.add(bytes([b1, 0xA0 + ten]).decode("euc-jp"))
+            except UnicodeDecodeError:
+                continue
+    return keep
+
+
+def keep_set_japanese_manga() -> set[str]:
+    """JIS X 0208 Level-1 + curated high-frequency manga JIS-L2 kanji keep set (RA8FW-2440)."""
+    keep = keep_set_japanese()
+    keep.update(_MANGA_EXTRA_KANJI)
+    # Include top JIS X 0208 Level-2 blocks (ku 48..54) covering ~500 additional manga kanji.
+    for ku in range(48, 55):
         b1 = 0xA0 + ku
         for ten in range(1, 95):
             try:
@@ -294,6 +329,7 @@ def build_keep_set(strategy: str) -> set[str] | None:
         "none": None,
         "korean_ksx1001": keep_set_korean(),
         "japanese_jis_l1": keep_set_japanese(),
+        "japanese_jis_l1_plus_manga_top500": keep_set_japanese_manga(),
         "chinese_gb2312_big5": keep_set_chinese(),
     }
     if strategy not in strategies:

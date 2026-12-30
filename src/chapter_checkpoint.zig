@@ -15,15 +15,16 @@ const util = @import("util.zig");
 pub const Error = err_mod.TranslateError;
 
 pub const max_queue: usize = 16;
-pub const max_pages: usize = 64;
-pub const max_bubbles: usize = 256;
-pub const max_page_bubbles: usize = 64;
-pub const max_line_breaks: usize = 2048;
-pub const max_text_pool: usize = 16384;
+pub const max_pages: usize = 128;
+pub const max_bubbles: usize = 1024;
+pub const max_page_bubbles: usize = 128;
+pub const max_line_breaks: usize = 4096;
+pub const max_text_pool: usize = 65536;
 pub const max_batch: usize = 16;
 pub const default_batch: usize = 8;
 pub const default_batt_pct: u8 = 25;
-pub const max_glossary_bytes: usize = 3072;
+pub const default_ckpt_interval_pages: u16 = 4;
+pub const max_glossary_bytes: usize = 18432;
 
 const resume_trailer_header_bytes: usize = 8; // [title_id: u32, chapter_order: u32]
 
@@ -49,6 +50,7 @@ pub const State = enum(u8) {
     paused_battery = 3,
     completed = 4,
     failed = 5,
+    paused_low_space = 6,
 };
 
 /// Active chapter pipeline stage.
@@ -79,6 +81,7 @@ pub const PauseReason = enum(u8) {
     reader_active = 1,
     display_busy = 2,
     low_battery = 3,
+    low_storage = 4,
 };
 
 /// Per-chapter status exposed to reader UI.
@@ -87,14 +90,16 @@ pub const ChapterState = enum(u8) {
     queued = 1,
     translating = 2,
     paused = 3,
+    failed = 4,
 };
 
-/// Power and foreground contention sample.
+/// Power, foreground contention, and optional timing sample for EWMA ETA estimation.
 pub const EnvState = struct {
     battery_pct: u8 = 100,
     charging: bool = false,
     reader_active: bool = false,
     display_busy: bool = false,
+    step_elapsed_ms: u32 = 0,
 };
 
 /// OCR page-detector output item.
@@ -133,22 +138,27 @@ pub const Status = struct {
     pause_reason: PauseReason = .none,
     resolved_lang: sidecar.Language = .unknown,
     has_active: bool = false,
+    elapsed_ms: u64 = 0,
+    ewma_page_ms: u32 = 0,
+    eta_ms: u64 = 0,
 };
 
 /// Validate detected OCR bubbles for one page before appending to active state.
+/// Uses a bounded bitset supporting up to `sidecar.max_page_bubbles` (1024) bubbles/page (RA8FW-2438).
 pub fn validateOcrBubbles(items: []const OcrBubble, text_buf: []const u8, pw: u16, ph: u16) Error!u32 {
-    var seen_mask: u64 = 0;
+    if (items.len > sidecar.max_page_bubbles) return Error.InvalidSize;
+    var seen_bits: [(sidecar.max_page_bubbles + 7) / 8]u8 = @splat(0);
     var extra_pool: u32 = 0;
     for (items) |b| {
         if (b.w == 0 or b.h == 0) return Error.ValidationFailed;
         if (@as(u32, b.x) + b.w > pw or @as(u32, b.y) + b.h > ph) return Error.ValidationFailed;
         if (b.shape != .rounded_rect and b.corner_radius != 0) return Error.ValidationFailed;
         if (b.ocr_confidence_bps > sidecar.max_confidence_bps) return Error.ValidationFailed;
-        if (items.len > 64) return Error.InvalidSize;
         if (b.reading_order >= items.len) return Error.ValidationFailed;
-        const bit: u64 = @as(u64, 1) << @intCast(b.reading_order);
-        if ((seen_mask & bit) != 0) return Error.ValidationFailed;
-        seen_mask |= bit;
+        const byte_idx: usize = @as(usize, b.reading_order) >> 3;
+        const bit_mask: u8 = @as(u8, 1) << @intCast(b.reading_order & 7);
+        if ((seen_bits[byte_idx] & bit_mask) != 0) return Error.ValidationFailed;
+        seen_bits[byte_idx] |= bit_mask;
 
         const end_u64: u64 = @as(u64, b.source_off) + b.source_len;
         if (end_u64 > text_buf.len) return Error.ValidationFailed;
@@ -223,14 +233,20 @@ pub fn validateChapterSpec(spec: *const ChapterSpec) Error!void {
 
 fn validateSidecarKey(key: *const sidecar.SidecarKey) Error!void {
     try sidecar.validateKey(key);
-    if (key.glossary_revision == 0) return Error.InvalidArg;
 }
 
 fn packMetaBits(chapter: *const ChapterSpec) u8 {
-    const lang_bits: u8 = @backingInt(chapter.lang_hint) & 0x03;
+    const raw_lang: u8 = @backingInt(chapter.lang_hint);
+    const lang_lo: u8 = raw_lang & 0x03;
+    const lang_hi: u8 = ((raw_lang >> 2) & 0x07) << 5;
     const trig_bits: u8 = (@backingInt(chapter.trigger) & 0x03) << 2;
     const unread_bit: u8 = @as(u8, @intFromBool(chapter.unread)) << 4;
-    return lang_bits | trig_bits | unread_bit;
+    return lang_lo | trig_bits | unread_bit | lang_hi;
+}
+
+fn unpackLangHint(meta_bits: u8) ?sidecar.Language {
+    const raw_lang: u8 = (meta_bits & 0x03) | (((meta_bits >> 5) & 0x07) << 2);
+    return sidecar.Language.fromRaw(raw_lang);
 }
 
 /// Encode `input` into a CRC-32-protected in-progress `TRN1` container inside `out_buf`.
@@ -277,7 +293,7 @@ pub fn restoreCheckpoint(bytes: []const u8, dst: RestoreTarget) Error!RestoredMe
     if (stage == .none or stage == .done) return Error.InvalidArg;
 
     const resolved_lang = sidecar.Language.fromRaw(view.header.key.source_lang) orelse return Error.InvalidArg;
-    const lang_hint = sidecar.Language.fromRaw(rm.meta_bits & 0x03) orelse return Error.InvalidArg;
+    const lang_hint = unpackLangHint(rm.meta_bits) orelse return Error.InvalidArg;
     const trigger = Trigger.fromRaw((rm.meta_bits >> 2) & 0x03) orelse return Error.InvalidArg;
     const unread = ((rm.meta_bits >> 4) & 0x01) != 0;
 

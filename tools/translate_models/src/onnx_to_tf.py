@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brighton Sikarskie
 """Offline ONNX-to-Keras graph translator and INT8 TFLite exporter."""
 
 from __future__ import annotations
@@ -204,6 +206,19 @@ def _emit_spatial_op(
     op, out_name = node.op_type, node.output[0]  # type: ignore[attr-defined]
     x = _as_nhwc(state, node.input[0], tf)  # type: ignore[attr-defined]
     if op == "ConvTranspose":
+        pads = [int(p) for p in at.get("pads", [0, 0, 0, 0])]  # type: ignore[union-attr]
+        out_pad = [int(p) for p in at.get("output_padding", [0, 0])]  # type: ignore[union-attr]
+        dilations = [int(d) for d in at.get("dilations", [1, 1])]  # type: ignore[union-attr]
+        group = int(at.get("group", 1))  # type: ignore[arg-type]
+        if any(p != 0 for p in out_pad):
+            msg = f"ConvTranspose {idx}: unsupported non-zero output_padding={out_pad}"
+            raise ValueError(msg)
+        if any(d != 1 for d in dilations):
+            msg = f"ConvTranspose {idx}: unsupported dilations={dilations}"
+            raise ValueError(msg)
+        if group != 1:
+            msg = f"ConvTranspose {idx}: unsupported group={group}"
+            raise ValueError(msg)
         w_arr = state.consts[node.input[1]].copy()  # type: ignore[attr-defined]
         has_b = len(node.input) >= _CONV_BIAS_INPUTS  # type: ignore[attr-defined]
         b_arr = state.consts[node.input[2]].copy() if has_b else None  # type: ignore[attr-defined]
@@ -218,6 +233,14 @@ def _emit_spatial_op(
         y = layer(x)
         w_tf = np.transpose(w_arr, (2, 3, 1, 0))  # type: ignore[attr-defined]
         layer.set_weights([w_tf, b_arr] if b_arr is not None else [w_tf])
+        if any(p != 0 for p in pads):
+            if len(pads) != 4 or any(p < 0 for p in pads):
+                msg = f"ConvTranspose {idx}: invalid pads={pads}"
+                raise ValueError(msg)
+            y = keras.layers.Cropping2D(  # type: ignore[attr-defined]
+                cropping=((pads[0], pads[2]), (pads[1], pads[3])),
+                name=f"deconv_crop_{idx}",
+            )(y)
         state.tensors[out_name] = y
     elif op == "BatchNormalization":
         sc, bs, mn, vr = (state.consts[k] for k in node.input[1:5])  # type: ignore[attr-defined]
@@ -230,8 +253,23 @@ def _emit_spatial_op(
         tgt = state.shapes[out_name]
         raw_mode = at.get("mode", b"nearest")
         mode = raw_mode.decode() if isinstance(raw_mode, bytes) else str(raw_mode)
-        method = "nearest" if mode == "nearest" else "bilinear"
-        state.tensors[out_name] = tf.image.resize(x, [tgt[2], tgt[3]], method=method)  # type: ignore[attr-defined]
+        raw_ctm = at.get("coordinate_transformation_mode", b"half_pixel")
+        ctm = raw_ctm.decode() if isinstance(raw_ctm, bytes) else str(raw_ctm)
+        if ctm not in ("asymmetric", "half_pixel", "align_corners", "pytorch_half_pixel"):
+            msg = f"Resize {idx}: unsupported coordinate_transformation_mode={ctm!r}"
+            raise ValueError(msg)
+        if mode == "nearest":
+            state.tensors[out_name] = tf.image.resize(x, [tgt[2], tgt[3]], method="nearest")  # type: ignore[attr-defined]
+        elif mode == "linear":
+            state.tensors[out_name] = tf.raw_ops.ResizeBilinear(  # type: ignore[attr-defined]
+                images=x,
+                size=[tgt[2], tgt[3]],
+                align_corners=(ctm == "align_corners"),
+                half_pixel_centers=(ctm in ("half_pixel", "pytorch_half_pixel")),
+            )
+        else:
+            msg = f"Resize {idx}: unsupported interpolation mode={mode!r}"
+            raise ValueError(msg)
     elif op == "GlobalAveragePool":
         state.tensors[out_name] = tf.reduce_mean(x, axis=[1, 2], keepdims=True)  # type: ignore[attr-defined]
     else:

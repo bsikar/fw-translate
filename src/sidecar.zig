@@ -24,18 +24,43 @@ pub const max_page_bubbles: u16 = 1024;
 pub const max_confidence_bps: u16 = 10000;
 pub const chapter_hash_bytes: usize = 32;
 pub const bflag_glossary: u8 = 1 << 0;
+/// 2-bit `RegionKind` packed in bits 1..2 of `BubbleRecord.bubble_flags`.
+pub const bflag_region_kind_shift: u3 = 1;
+pub const bflag_region_kind_mask: u8 = 0x06;
+pub const bflag_valid_mask: u8 = bflag_glossary | bflag_region_kind_mask;
+
+/// Semantic region class of a detected bubble/text box (2-bit wire encoding in `bubble_flags[2:1]`).
+pub const RegionKind = enum(u2) {
+    dialogue = 0,
+    narration = 1,
+    sfx = 2,
+    sign = 3,
+
+    pub fn fromFlags(bubble_flags: u8) RegionKind {
+        return @fromBackingInt(@intCast(@as(u2, @truncate((bubble_flags & bflag_region_kind_mask) >> bflag_region_kind_shift))));
+    }
+
+    pub fn packIntoFlags(self: RegionKind, base_flags: u8) u8 {
+        return (base_flags & ~bflag_region_kind_mask) | (@as(u8, @backingInt(self)) << bflag_region_kind_shift);
+    }
+};
 
 /// Header flag indicating an in-progress resumable chapter checkpoint rather
 /// than a finalized translation sidecar.
 pub const flag_in_progress: u16 = 1 << 0;
 pub const flag_valid_mask: u16 = flag_in_progress;
 
-/// Translation source script / language identifier.
+/// Translation source / target language identifier (wire-compatible with `TRN1` v1 `0..3` + extended pairs).
 pub const Language = enum(u8) {
     unknown = 0,
     korean = 1,
     japanese = 2,
     chinese = 3,
+    chinese_trad = 4,
+    english = 5,
+    spanish = 6,
+    french = 7,
+    german = 8,
 
     /// Decode a raw wire byte safely without panicking on unknown discriminants.
     pub fn fromRaw(raw: u8) ?Language {
@@ -44,6 +69,11 @@ pub const Language = enum(u8) {
             1 => .korean,
             2 => .japanese,
             3 => .chinese,
+            4 => .chinese_trad,
+            5 => .english,
+            6 => .spanish,
+            7 => .french,
+            8 => .german,
             else => null,
         };
     }

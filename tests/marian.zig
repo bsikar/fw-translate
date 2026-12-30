@@ -379,7 +379,7 @@ fn refStepLogitsF64(
 
 fn refEmbed(view: cont.TmntView, tok: u32, pos: usize, d: usize, scale_emb: bool, out: []f64) !void {
     const emb_ref = try view.tensorAt(0);
-    const emb_w = view.i8Slice(emb_ref);
+    const emb_w = try view.i8Slice(emb_ref);
     const pos_ref = try view.tensorAt(1);
     const amp: f64 = if (scale_emb) std.math.sqrt(@as(f64, @floatFromInt(d))) else 1.0;
     const half = d / 2;
@@ -388,7 +388,7 @@ fn refEmbed(view: cont.TmntView, tok: u32, pos: usize, d: usize, scale_emb: bool
         const ef = @as(f64, @floatFromInt(@as(i16, q) - @as(i16, emb_ref.zero_point))) * @as(f64, emb_ref.scale);
         var pv: f64 = 0.0;
         if (pos_ref.dtype == .f32) {
-            pv = @as(f64, view.f32At(pos_ref, pos * d + i));
+            pv = @as(f64, try view.f32At(pos_ref, pos * d + i));
         } else if (half > 0 and i < half * 2) {
             const pair_idx = if (i < half) i else i - half;
             const exponent: f64 = if (half > 1)
@@ -404,7 +404,7 @@ fn refEmbed(view: cont.TmntView, tok: u32, pos: usize, d: usize, scale_emb: bool
 
 fn refMatVec(view: cont.TmntView, w_slot: usize, b_slot: usize, x: []const f64, out: []f64, use_act_quant: bool) !void {
     const w_ref = try view.tensorAt(w_slot);
-    const w_i8 = view.i8Slice(w_ref);
+    const w_i8 = try view.i8Slice(w_ref);
     const b_ref = try view.tensorAt(b_slot);
     const has_b = b_ref.dtype == .f32;
     var act_scale: f64 = 1.0;
@@ -444,7 +444,7 @@ fn refMatVec(view: cont.TmntView, w_slot: usize, b_slot: usize, x: []const f64, 
                 acc += x[c] * wv;
             }
         }
-        const bv: f64 = if (has_b) @as(f64, view.f32At(b_ref, r)) else 0.0;
+        const bv: f64 = if (has_b) @as(f64, try view.f32At(b_ref, r)) else 0.0;
         out[r] = bv + acc;
     }
 }
@@ -459,7 +459,7 @@ fn refLn(view: cont.TmntView, g_slot: usize, b_slot: usize, eps: f32, x: []f64) 
     for (x) |xv| vs += (xv - mean) * (xv - mean);
     const inv = 1.0 / std.math.sqrt(vs / @as(f64, @floatFromInt(x.len)) + @as(f64, eps));
     for (x, 0..) |*xv, i| {
-        xv.* = (xv.* - mean) * inv * @as(f64, view.f32At(g_ref, i)) + @as(f64, view.f32At(b_ref, i));
+        xv.* = (xv.* - mean) * inv * @as(f64, try view.f32At(g_ref, i)) + @as(f64, try view.f32At(b_ref, i));
     }
 }
 
@@ -921,7 +921,7 @@ test "single-file TMNT embeds TVOC and TSLT via vocabView and shortlistView" {
     const rng = try sl.rowRange(3);
     try expectEqual(@as(u32, 0), rng.start);
     try expectEqual(@as(u32, 1), rng.end);
-    try expectEqual(@as(u32, 3), sl.entryAt(0));
+    try expectEqual(@as(u32, 3), try sl.entryAt(0));
 
     // Corrupting a byte inside embedded TVOC must fail payload CRC-32 check.
     out[view.header.vocab_off + view.header.vocab_bytes - 1] ^= 0x01;

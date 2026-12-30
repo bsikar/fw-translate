@@ -45,7 +45,8 @@ pub fn batchDecode(
     const mem = try bp.bindBatchMem(work_buf, plan);
     const sl_view_opt = if (plan.use_shortlist) (try view.shortlist() orelse return Error.NotFound) else null;
 
-    var slots: [bp.max_batch]bp.SlotState = @splat(.{});
+    const slots = mem.slots;
+    for (slots) |*sl| sl.* = .{};
     var next_job: usize = 0;
     var completed_jobs: usize = 0;
     var decoder_steps: usize = 0;
@@ -75,32 +76,33 @@ pub fn batchDecode(
             }
         }
 
-        var lanes: [bp.max_batch * bp.max_beam]bp.LaneRef = undefined;
+        const lanes = mem.lanes;
         var lane_count: usize = 0;
         s = 0;
         while (s < plan.batch_size) : (s += 1) {
             if (!slots[s].active) continue;
             var b: usize = 0;
             while (b < slots[s].alive_beams) : (b += 1) {
-                lanes[lane_count] = .{ .slot = s, .beam = b };
+                lanes[lane_count] = .{ .slot = @intCast(s), .beam = @intCast(b) };
                 lane_count += 1;
             }
         }
         if (lane_count == 0) break;
 
         var step_bytes: u64 = 0;
-        try step.runBatchDecoderStep(view, plan, &mem, &slots, lanes[0..lane_count], &step_bytes);
+        try step.runBatchDecoderStep(view, plan, &mem, slots, lanes[0..lane_count], &step_bytes);
 
-        var best_toks: [bp.max_batch * bp.max_beam]u32 = @splat(0);
+        const best_toks = mem.best_toks;
+        @memset(best_toks[0..lane_count], 0);
         var cand_counts: [bp.max_batch]usize = @splat(0);
         if (sl_view_opt != null) {
             try step.scoreLmHeadShortlist(
                 view,
                 plan,
                 &mem,
-                &slots,
+                slots,
                 lanes[0..lane_count],
-                &best_toks,
+                best_toks[0..lane_count],
                 &cand_counts,
                 &step_bytes,
             );
@@ -110,7 +112,7 @@ pub fn batchDecode(
                 plan,
                 &mem,
                 lanes[0..lane_count],
-                &best_toks,
+                best_toks[0..lane_count],
                 &step_bytes,
             );
             s = 0;

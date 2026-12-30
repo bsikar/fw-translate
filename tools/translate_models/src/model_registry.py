@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brighton Sikarskie
 """Pinned model metadata, upstream sources, and Ethos-U55 compile defaults."""
 
 from __future__ import annotations
@@ -75,6 +77,16 @@ class ModelPipelineSpec:
 DETECTOR_PREPROCESS = PreprocessSpec(
     width=256,
     height=256,
+    mean=(0.485, 0.456, 0.406),
+    inv_std=(1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225),
+    input_scale=1.0 / 255.0,
+)
+
+# Higher-resolution tiled detector profile (paired with `detector_post.planVerticalTiles`
+# and `ocr_preprocess.planDetectorTiles`) for dense manga kanji and long-strip webtoons (RA8FW-2439).
+DETECTOR_TILED_PREPROCESS = PreprocessSpec(
+    width=384,
+    height=384,
     mean=(0.485, 0.456, 0.406),
     inv_std=(1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225),
     input_scale=1.0 / 255.0,

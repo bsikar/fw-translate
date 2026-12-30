@@ -278,7 +278,7 @@ fn validateBoxAndFlags(
     if (TextOrientation.fromRaw(orient_raw) == null) return Error.InvalidArg;
     if (confidence_bps > max_confidence_bps) return Error.InvalidArg;
     if (english_text_len > 0 and font_size_px == 0) return Error.InvalidArg;
-    if ((bubble_flags & ~bflag_glossary) != 0) return Error.InvalidArg;
+    if ((bubble_flags & ~sidecar.bflag_valid_mask) != 0) return Error.InvalidArg;
     if (!allZero(reserved)) return Error.InvalidArg;
 }
 

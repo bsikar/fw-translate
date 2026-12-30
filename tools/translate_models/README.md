@@ -34,11 +34,13 @@ real-model `fw_translate` Zig golden parity:
 ```bash
 python3 -m unittest discover -s tools/translate_models/tests -v
 python3 tools/translate_models/src/build_translate_models.py --check
-zig build test --build-file tools/translate_models/build.zig
+zig build --build-file tools/translate_models/build.zig test --summary all
 ```
 
-Regenerate all `.npub` containers (with embedded `TCHR` charsets), host-side `.tchr` fixtures, manifests, and goldens in a
-CUDA PyTorch (`cu128`) + TensorFlow + `ethos-u-vela==5.1.0` environment:
+Install cross-platform CPU dependencies via `python3 -m pip install -r tools/translate_models/requirements.txt`
+(or Windows RTX 5070 CUDA 12.8 dependencies via `requirements-rtx5070.txt`), then regenerate `.npub`
+containers (with embedded `TCHR` charsets via bundled `src/vela_gen.py`), host-side `.tchr` fixtures,
+manifests, and goldens:
 
 ```bash
 python3 tools/translate_models/src/build_translate_models.py --build det ko zh ja
@@ -63,22 +65,25 @@ python3 tools/translate_models/src/build_translate_models.py --build det ko zh j
 
 ## Measured Pipeline Metrics (RTX 5070 + Vela 5.1.0)
 
-Measured from `generated/model_manifests.json`; two back-to-back runs (`B1`, `B2`)
-verified byte-for-byte identical `.npub` SHA-256 digests across all four models:
+Measured from `generated/model_manifests.json` (5-region pre-`tchr_charset`-embedding baseline);
+two back-to-back runs (`B1`, `B2`) verified byte-for-byte identical `.npub` SHA-256 digests across
+all four models. Running `build_translate_models.py --build` today embeds the corresponding
+`TCHR` charset (`generated/{ko,zh,ja}_charset.tchr`) as region slot 5 (`BAKED` `role=other`),
+adding `16,969 B` (`ko`), `35,547 B` (`zh`), and `22,193 B` (`ja`) plus 16 B region descriptor
+and 4-byte alignment (~`75 KiB` total across all three recognizers, bringing the 4-model OSPI
+footprint from `8,121,540 B` to ~`8,196,304 B`):
 
-| Model | Input Shape | Classes | Max Diff | Float vs INT8 Eval | SRAM (KiB) | CPU / NPU Ops | `.npub` Size / SHA-256 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `det` | `1x256x256x3` | n/a | `1.49e-08` | Mask IoU `0.9526`, F1 `0.9757` | `1218.83` | `0` / `80` (`100%`) | `650,352 B` (`96a09f94...`) |
-| `ko` | `1x48x256x3` | `2,446` | `2.09e-06` | CER float `0.0000` / int8 `0.0714` | `562.86` | `0` / `250` (`100%`) | `2,476,360 B` (`d8a71a6e...`) |
-| `zh` | `1x48x256x3` | `5,100` | `2.09e-06` | CER float `0.0000` / int8 `0.2000` | `572.69` | `0` / `322` (`100%`) | `2,854,016 B` (`19f0b89c...`) |
-| `ja` | `1x48x256x3` | `3,191` | `2.21e-06` | CER float `0.0000` / int8 `0.1538` | `445.48` | `0` / `355` (`100%`) | `2,140,812 B` (`b75eb14f...`) |
+| Model | Input Shape | Classes | Max Diff | Float vs INT8 Eval | SRAM (KiB) | CPU / NPU Ops | 5-Region `.npub` (Manifest) | Embedded `.tchr` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `det` | `1x256x256x3` | n/a | `1.49e-08` | Mask IoU `0.9526`, F1 `0.9757` | `1218.83` | `0` / `80` (`100%`) | `650,352 B` (`96a09f94...`) | n/a |
+| `ko` | `1x48x256x3` | `2,446` | `2.09e-06` | CER float `0.0000` / int8 `0.0714` | `562.86` | `0` / `250` (`100%`) | `2,476,360 B` (`d8a71a6e...`) | `+16,969 B` |
+| `zh` | `1x48x256x3` | `5,100` | `2.09e-06` | CER float `0.0000` / int8 `0.2000` | `572.69` | `0` / `322` (`100%`) | `2,854,016 B` (`19f0b89c...`) | `+35,547 B` |
+| `ja` | `1x48x256x3` | `3,191` | `2.21e-06` | CER float `0.0000` / int8 `0.1538` | `445.48` | `0` / `355` (`100%`) | `2,140,812 B` (`b75eb14f...`) | `+22,193 B` |
 
-## Windows RTX 5070 Local QAT + Vela 5.1.0 Verification (2026-12-19)
+## Synthetic QAT Smoke Demo & Vela 5.1.0 Verification (2026-12-19)
 
-- Reproducible environment: [`requirements-rtx5070.txt`](requirements-rtx5070.txt) + [`scripts/setup_rtx5070_venv.ps1`](scripts/setup_rtx5070_venv.ps1) (`torch==2.11.0+cu128`, `tensorflow==2.22.0`, `tf-keras==2.22.0`, `ai-edge-litert==2.5.0`, `onnx==1.24.0`, `onnxruntime==1.32.0`, `ethos-u-vela==5.1.0`, CUDA verified on `NVIDIA GeForce RTX 5070`).
-- Short CUDA INT8 fake-quantization helper (`src/qat_finetune.py`, 100 steps, seed 42, `cuda:0`):
-  - `det`: loss `0.693101 -> 0.417624` (`0.478s`)
-  - `ocr`: loss `4.167904 -> 3.777722` (`0.362s`)
-- Freshly rebuilt and verified with `src/vela_compat_check.py` (`NPU1` header, FNV-1a digest, bounds, and `OP_STOP`):
-  - `fw_translate_det.npub`: `650,352 B`, 5 regions, `fnv1a=ok`, `cmd_words=2852`, `stop=True` (**PASS**)
-  - `fw_translate_ja.npub`: `2,141,196 B`, 5 regions, `fnv1a=ok`, `cmd_words=63659`, `stop=True` (**PASS**)
+- Reproducible environments: cross-platform CPU [`requirements.txt`](requirements.txt) / [`pyproject.toml`](pyproject.toml), or Windows RTX 5070 CUDA 12.8 [`requirements-rtx5070.txt`](requirements-rtx5070.txt) + [`scripts/setup_rtx5070_venv.ps1`](scripts/setup_rtx5070_venv.ps1) (`ethos-u-vela==5.1.0`).
+- **Synthetic QAT smoke test only (`src/qat_finetune.py --allow-synthetic-demo`):** Exercises a 3-layer dummy CNN on random `torch.rand()` tensors (100 steps, seed 42, `cuda:0`) to verify STE fake-quantization plumbing and CUDA execution -- it is **not** real PaddleOCR detector/OCR QAT and is not invoked by `build_translate_models.py`:
+  - synthetic `det` dummy CNN: loss `0.693101 -> 0.417624` (`0.478s`)
+  - synthetic `ocr` dummy CNN: loss `4.167904 -> 3.777722` (`0.362s`)
+- Verified with `src/vela_compat_check.py` (`NPU1` header, FNV-1a digest, bounds, and `OP_STOP`) against pre-embedding 5-region `.npub` builds (`fw_translate_det.npub`: `650,352 B`, `cmd_words=2852`; `fw_translate_ja.npub`: `2,140,812 B` manifest baseline / `2,141,196 B` on a separate non-cached re-compile with `cmd_words=63659`, both `fnv1a=ok`, `stop=True`, **PASS**).

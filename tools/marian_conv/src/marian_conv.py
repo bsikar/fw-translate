@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -211,11 +212,20 @@ def _verify_with_zig_runner(
             max_diff = max(max_diff, diff)
             p_step["zig_logits_sha256"] = z_step["logits_sha256"]
             p_step["zig_selected_logit_bits"] = z_step["selected_logit_bits"]
+        if zig_rep.get("batch_full") is not None:
+            bf_ids = zig_rep["batch_full"]["cases"][idx]["greedy_ids"]
+            if bf_ids != z_case["greedy_ids"]:
+                msg = f"case {idx}: Zig batch_full decode diverged from single decode"
+                raise ValueError(msg)
         if zig_rep.get("batch_shortlist") is not None:
             sl_ids = zig_rep["batch_shortlist"]["cases"][idx]["greedy_ids"]
             if sl_ids != z_case["greedy_ids"]:
                 msg = f"case {idx}: Zig shortlist batched decode diverged from single decode"
                 raise ValueError(msg)
+
+    if not math.isfinite(max_diff) or max_diff > 1e-2:
+        msg = f"Zig vs Python step logit max_diff={max_diff} exceeds tolerance 1e-2"
+        raise ValueError(msg)
 
     batch_summary: dict[str, object] = {"max_step_logit_diff": round(max_diff, 9)}
     if zig_rep.get("batch_full") is not None:

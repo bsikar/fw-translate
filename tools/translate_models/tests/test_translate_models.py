@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brighton Sikarskie
 """Offline stdlib unit tests for `tools/translate_models` (no Vela/TF/Torch required)."""
 
 from __future__ import annotations
@@ -152,11 +154,12 @@ class TranslateModelsTest(unittest.TestCase):
         self._check_eq(list(u8_bytes), [40, 50, 60, 100, 110, 120, 10, 20, 30, 70, 80, 90])
         self._check_eq(len(i8_bytes), _EXPECTED_PATCH_I8_LEN)
 
-    def test_committed_artifacts_valid_if_present(self) -> None:
-        """Verify committed manifests and TCHR tables when generated directory exists."""
+    def test_committed_artifacts_valid_and_present(self) -> None:
+        """Fail if model_manifests.json is missing and verify all committed artifacts."""
         gen_dir = Path(__file__).resolve().parents[1] / "generated"
-        if (gen_dir / "model_manifests.json").is_file():
-            self._check_eq(check_committed_artifacts(gen_dir), [])
+        manifest = gen_dir / "model_manifests.json"
+        self.assertTrue(manifest.is_file(), f"missing required manifest: {manifest}")
+        self._check_eq(check_committed_artifacts(gen_dir), [])
 
 
 _SCALE_TOL = 1e-5
@@ -274,3 +277,81 @@ class TestVelaCompatAndQatHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAuditRemediations(unittest.TestCase):
+    """Regression tests for Sprint 4 audit fixes (RA8FW-2129, 2144, 2148, 2440, 2499)."""
+
+    def test_load_vela_gen_resolves_bundled_module(self) -> None:
+        import build_translate_models as btm  # noqa: PLC0415
+
+        mod = btm._load_vela_gen()
+        self.assertTrue(hasattr(mod, "distill_blob"))
+
+    def test_cli_zero_args_returns_usage_code_2(self) -> None:
+        import build_translate_models as btm  # noqa: PLC0415
+
+        self.assertEqual(btm.main([]), 2)
+
+    def test_find_vela_bin_supports_windows_vela_exe(self) -> None:
+        import tempfile  # noqa: PLC0415
+        import build_translate_models as btm  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_py = Path(td) / "python.exe"
+            fake_vela = Path(td) / "vela.exe"
+            fake_py.write_bytes(b"")
+            fake_vela.write_bytes(b"")
+            orig_which = btm.shutil.which
+            try:
+                btm.shutil.which = lambda _name: None  # type: ignore[assignment]
+                self.assertEqual(btm._find_vela_bin(fake_py), fake_vela)
+            finally:
+                btm.shutil.which = orig_which
+
+    def test_eval_phrases_disjoint_from_eval_corpus(self) -> None:
+        import json  # noqa: PLC0415
+        import build_translate_models as btm  # noqa: PLC0415
+        from model_registry import MODEL_SPECS  # noqa: PLC0415
+
+        corpus_path = Path(__file__).resolve().parents[2] / "translate_eval" / "corpus" / "eval_corpus.json"
+        corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
+        corpus_texts = {
+            b["source_text"]
+            for page in corpus["pages"]
+            for b in page["bubbles"]
+        }
+        dummy_fonts = Path("/nonexistent")
+        for name in ("ko", "zh", "ja"):
+            cases = btm._eval_cases_for_spec(MODEL_SPECS[name], dummy_fonts)
+            for phrase, *_ in cases:
+                self.assertNotIn(phrase, corpus_texts, f"{name} phrase leaked into eval_corpus.json: {phrase}")
+
+    def test_vela_compat_handles_truncated_region_table_and_bad_flags(self) -> None:
+        import struct  # noqa: PLC0415
+        from vela_compat_check import check_npub_bytes, fnv1a32  # noqa: PLC0415
+
+        # Truncated region table (region_count=4 but buffer only has 32B header).
+        trunc_hdr = struct.pack("<8I", 0x3155_504E, 1, 32, 4, 32, 4, 256, fnv1a32(b""))
+        rep = check_npub_bytes(trunc_hdr, path="trunc.npub")
+        self.assertFalse(rep.ok)
+        self.assertTrue(any("exceeds total_bytes" in e for e in rep.errors))
+
+        # Region with both BAKED and ALIAS flags + forward alias.
+        desc = struct.pack("<4I", 0, 0x3, 4, 1)
+        body = desc + b"\x00\x00\x00\x00"
+        hdr = struct.pack("<8I", 0x3155_504E, 1, 32 + len(body), 1, 48, 4, 256, fnv1a32(body))
+        rep2 = check_npub_bytes(hdr + body, path="bad_flags.npub")
+        self.assertFalse(rep2.ok)
+        self.assertTrue(any("both BAKED and ALIAS" in e for e in rep2.errors))
+
+    def test_ja_vertical_glyph_map_and_manga_kanji_strategy(self) -> None:
+        from ja_vertical_adapt import map_vertical_glyph  # noqa: PLC0415
+        from tchr_format import build_keep_set  # noqa: PLC0415
+
+        self.assertEqual(map_vertical_glyph("\u300c"), "\ufe41")
+        self.assertEqual(map_vertical_glyph("\u30fc"), "\ufe31")
+        ks = build_keep_set("japanese_jis_l1_plus_manga_top500")
+        assert ks is not None
+        for ch in ("\u5486", "\u54ee", "\u6bb2", "\u6ec5", "\u7149", "\u7344", "\u65ac", "\u546a"):
+            self.assertIn(ch, ks)

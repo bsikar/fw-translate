@@ -27,12 +27,27 @@ pub const OcrModel = enum(u8) {
     chinese = 3,
 };
 
-/// NMT translation model profile selected for a source language.
+/// NMT translation model profile selected for a `(source, target)` language pair.
 pub const NmtModel = enum(u8) {
     none = 0,
     ko_en = 1,
     ja_en = 2,
     zh_en = 3,
+    es_en = 4,
+    fr_en = 5,
+    de_en = 6,
+    en_es = 7,
+    en_fr = 8,
+    en_de = 9,
+    en_ja = 10,
+    en_ko = 11,
+    en_zh = 12,
+};
+
+/// Explicit translation language pair (`source -> target`).
+pub const LangPair = struct {
+    source: Language = .unknown,
+    target: Language = .english,
 };
 
 /// Codepoint counts by script bucket.
@@ -65,6 +80,39 @@ pub fn parseLanguageHint(raw_hint: []const u8) Language {
     }
     if (matchesTagPrefix(trimmed, "zh") or matchesTagPrefix(trimmed, "zho") or matchesExactIgnoreCase(trimmed, "chi") or matchesExactIgnoreCase(trimmed, "cmn") or matchesExactIgnoreCase(trimmed, "yue") or matchesExactIgnoreCase(trimmed, "chinese")) {
         return .chinese;
+    }
+    return .unknown;
+}
+
+/// Parse an extended BCP-47 / reader language tag distinguishing `zh-Hant`/`zh_TW` from `zh-Hans`
+/// and supporting European target/source languages (`en`, `es`, `fr`, `de`) (RA8FW-2552).
+pub fn parseLanguageTag(raw_tag: []const u8) Language {
+    const trimmed = trimAsciiWhitespace(raw_tag);
+    if (trimmed.len == 0) return .unknown;
+
+    if (matchesTagPrefix(trimmed, "ko") or matchesExactIgnoreCase(trimmed, "kor") or matchesExactIgnoreCase(trimmed, "korean")) {
+        return .korean;
+    }
+    if (matchesTagPrefix(trimmed, "ja") or matchesTagPrefix(trimmed, "jp") or matchesExactIgnoreCase(trimmed, "jpn") or matchesExactIgnoreCase(trimmed, "japanese")) {
+        return .japanese;
+    }
+    if (matchesTagPrefix(trimmed, "zh") or matchesTagPrefix(trimmed, "zho") or matchesExactIgnoreCase(trimmed, "chi") or matchesExactIgnoreCase(trimmed, "cmn") or matchesExactIgnoreCase(trimmed, "yue") or matchesExactIgnoreCase(trimmed, "chinese")) {
+        if (containsSubtagIgnoreCase(trimmed, "hant") or containsSubtagIgnoreCase(trimmed, "tw") or containsSubtagIgnoreCase(trimmed, "hk") or containsSubtagIgnoreCase(trimmed, "mo")) {
+            return .chinese_trad;
+        }
+        return .chinese;
+    }
+    if (matchesTagPrefix(trimmed, "en") or matchesExactIgnoreCase(trimmed, "eng") or matchesExactIgnoreCase(trimmed, "english")) {
+        return .english;
+    }
+    if (matchesTagPrefix(trimmed, "es") or matchesExactIgnoreCase(trimmed, "spa") or matchesExactIgnoreCase(trimmed, "spanish")) {
+        return .spanish;
+    }
+    if (matchesTagPrefix(trimmed, "fr") or matchesExactIgnoreCase(trimmed, "fra") or matchesExactIgnoreCase(trimmed, "fre") or matchesExactIgnoreCase(trimmed, "french")) {
+        return .french;
+    }
+    if (matchesTagPrefix(trimmed, "de") or matchesExactIgnoreCase(trimmed, "deu") or matchesExactIgnoreCase(trimmed, "ger") or matchesExactIgnoreCase(trimmed, "german")) {
+        return .german;
     }
     return .unknown;
 }
@@ -117,21 +165,44 @@ pub fn selectFromHintTag(hint_tag: []const u8, sample_utf8: []const u8) Error!Se
 /// Map a resolved language to its OCR recognizer model identifier.
 pub fn ocrModelFor(lang: Language) OcrModel {
     return switch (lang) {
-        .unknown => .none,
         .korean => .korean,
         .japanese => .japanese,
-        .chinese => .chinese,
+        .chinese, .chinese_trad => .chinese,
+        .unknown, .english, .spanish, .french, .german => .none,
     };
 }
 
-/// Map a resolved language to its NMT translator model identifier.
+/// Map a resolved source language to its default `-> en` NMT translator model identifier.
 pub fn nmtModelFor(lang: Language) NmtModel {
-    return switch (lang) {
-        .unknown => .none,
-        .korean => .ko_en,
-        .japanese => .ja_en,
-        .chinese => .zh_en,
-    };
+    return nmtModelForPair(lang, .english);
+}
+
+/// Map an explicit `(source, target)` language pair to its NMT model identifier.
+pub fn nmtModelForPair(src: Language, tgt: Language) NmtModel {
+    if (src == tgt or src == .unknown or tgt == .unknown) return .none;
+    if (tgt == .english) {
+        return switch (src) {
+            .korean => .ko_en,
+            .japanese => .ja_en,
+            .chinese, .chinese_trad => .zh_en,
+            .spanish => .es_en,
+            .french => .fr_en,
+            .german => .de_en,
+            else => .none,
+        };
+    }
+    if (src == .english) {
+        return switch (tgt) {
+            .spanish => .en_es,
+            .french => .en_fr,
+            .german => .en_de,
+            .japanese => .en_ja,
+            .korean => .en_ko,
+            .chinese, .chinese_trad => .en_zh,
+            else => .none,
+        };
+    }
+    return .none;
 }
 
 const Decision = struct {
@@ -236,6 +307,17 @@ fn matchesTagPrefix(value: []const u8, prefix: []const u8) bool {
     if (value.len == prefix.len) return true;
     const sep = value[prefix.len];
     return sep == '-' or sep == '_';
+}
+
+fn containsSubtagIgnoreCase(value: []const u8, subtag: []const u8) bool {
+    var start: usize = 0;
+    while (start < value.len) {
+        var end = start;
+        while (end < value.len and value[end] != '-' and value[end] != '_') : (end += 1) {}
+        if (matchesExactIgnoreCase(value[start..end], subtag)) return true;
+        start = end + 1;
+    }
+    return false;
 }
 
 fn toLowerAscii(b: u8) u8 {

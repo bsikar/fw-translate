@@ -83,7 +83,7 @@ pub fn runBatchDecoderStep(
     view: TmntView,
     plan: BatchPlan,
     mem: *const BatchMem,
-    slots: *[bp.max_batch]SlotState,
+    slots: []SlotState,
     lanes: []const LaneRef,
     bytes_read: *u64,
 ) Error!void {
@@ -104,7 +104,7 @@ pub fn runBatchDecoderStep(
         } else {
             try embedInto(view, sl.cur_toks[lr.beam], sl.dec_pos, mem.bat_x[m * d ..][0..d], mem.f32_tmp_a[0..d], bytes_read);
         }
-        const g_lane = lr.slot * plan.beam_k + lr.beam;
+        const g_lane = @as(usize, lr.slot) * plan.beam_k + @as(usize, lr.beam);
         mem.kv_parent[g_lane * plan.max_tgt + sl.dec_pos] = sl.prev_lanes[lr.beam];
     }
 
@@ -146,7 +146,7 @@ fn runBatchSsruLayer(
     try projBatchOptBias(view, dec_base + 1, dec_base + 2, mem.bat_in[0 .. count * d], count, d, d, mem.bat_out[0 .. count * d], mem, bytes_read);
 
     for (lanes, 0..) |lr, m| {
-        const g_lane = lr.slot * plan.beam_k + lr.beam;
+        const g_lane = @as(usize, lr.slot) * plan.beam_k + @as(usize, lr.beam);
         const cell = mem.ssru_cell[g_lane * plan.ssru_lane_elems + dl * d ..][0..d];
         const u_vec = mem.bat_ctx[m * d ..][0..d];
         const f_vec = mem.bat_out[m * d ..][0..d];
@@ -166,7 +166,7 @@ fn runBatchSelfAttnLayer(
     view: TmntView,
     plan: BatchPlan,
     mem: *const BatchMem,
-    slots: *const [bp.max_batch]SlotState,
+    slots: []const SlotState,
     lanes: []const LaneRef,
     self_base: usize,
     dl: usize,
@@ -181,7 +181,7 @@ fn runBatchSelfAttnLayer(
     try projBatch(view, self_base + 2, self_base + 3, mem.bat_in[0 .. count * d], count, d, d, mem.bat_kv_k[0 .. count * d], mem, bytes_read);
     try projBatch(view, self_base + 4, self_base + 5, mem.bat_in[0 .. count * d], count, d, d, mem.bat_kv_v[0 .. count * d], mem, bytes_read);
     for (lanes, 0..) |lr, m| {
-        const g_lane = lr.slot * plan.beam_k + lr.beam;
+        const g_lane = @as(usize, lr.slot) * plan.beam_k + @as(usize, lr.beam);
         const pos = slots[lr.slot].dec_pos;
         const dst_off = g_lane * plan.self_lane_elems + dl * plan.max_tgt * d + pos * d;
         @memcpy(mem.self_k[dst_off .. dst_off + d], mem.bat_kv_k[m * d ..][0..d]);
@@ -197,7 +197,7 @@ fn runBatchCrossAttnLayer(
     view: TmntView,
     plan: BatchPlan,
     mem: *const BatchMem,
-    slots: *const [bp.max_batch]SlotState,
+    slots: []const SlotState,
     lanes: []const LaneRef,
     cross_base: usize,
     dl: usize,
@@ -211,7 +211,7 @@ fn runBatchCrossAttnLayer(
     try projBatch(view, cross_base + 0, cross_base + 1, mem.bat_in[0 .. count * d], count, d, d, mem.bat_q[0 .. count * d], mem, bytes_read);
     for (lanes, 0..) |lr, m| {
         const src_len = slots[lr.slot].src_len;
-        const coff = lr.slot * plan.cross_slot_elems + dl * plan.enc_seq_elems;
+        const coff = @as(usize, lr.slot) * plan.cross_slot_elems + dl * plan.enc_seq_elems;
         attendSeq(mem.bat_q[m * d ..][0..d], mem.cross_k[coff .. coff + src_len * d], mem.cross_v[coff .. coff + src_len * d], src_len, n_heads, d, mem.attn_scores[0..src_len], mem.bat_ctx[m * d ..][0..d]);
     }
     try projBatch(view, cross_base + 6, cross_base + 7, mem.bat_ctx[0 .. count * d], count, d, d, mem.bat_out[0 .. count * d], mem, bytes_read);
@@ -243,11 +243,11 @@ pub fn scoreLmHeadFull(
     plan: BatchPlan,
     mem: *const BatchMem,
     lanes: []const LaneRef,
-    best_toks: *[bp.max_batch * bp.max_beam]u32,
+    best_toks: []u32,
     bytes_read: *u64,
 ) Error!void {
     const w_ref = try view.tensorAt(2);
-    const w_i8 = view.i8Slice(w_ref);
+    const w_i8 = try view.i8Slice(w_ref);
     const b_ref = try view.tensorAt(3);
     const has_bias = b_ref.dtype == .f32;
     const cols = plan.d_model;
@@ -256,18 +256,22 @@ pub fn scoreLmHeadFull(
 
     quantizeLanes(w_ref, mem, count, cols);
 
-    var best_scores: [bp.max_batch * bp.max_beam]f32 = @splat(0.0);
+    const best_scores = mem.best_scores[0..count];
+    const has_best = mem.has_best[0..count];
+    @memset(best_scores, -std.math.inf(f32));
+    @memset(has_best, 0);
     var r: usize = 0;
     while (r < rows) : (r += 1) {
         const row_w = w_i8[r * cols .. (r + 1) * cols];
-        const b_val: f32 = if (has_bias) view.f32At(b_ref, r) else 0.0;
+        const b_val: f32 = if (has_bias) try view.f32At(b_ref, r) else 0.0;
         var m: usize = 0;
         while (m < count) : (m += 1) {
             const dot = ops.dotI8(mem.q_tmp_batch[m * cols ..][0..cols], row_w);
-            const score = b_val + mem.bat_scales[m] * @as(f32, @floatFromInt(dot -% mem.bat_zp_corrs[m]));
+            const score = ops.scaledMatmulAcc(b_val, mem.bat_scales[m], w_ref.scale, dot -% mem.bat_zp_corrs[m]);
             if (plan.beam_k > 1) {
                 mem.beam_logits[m * plan.cand_cap + r] = score;
-            } else if (r == 0 or score > best_scores[m]) {
+            } else if (std.math.isFinite(score) and (has_best[m] == 0 or score > best_scores[m])) {
+                has_best[m] = 1;
                 best_scores[m] = score;
                 best_toks[m] = @intCast(r);
             }
@@ -283,14 +287,14 @@ pub fn scoreLmHeadShortlist(
     view: TmntView,
     plan: BatchPlan,
     mem: *const BatchMem,
-    slots: *const [bp.max_batch]SlotState,
+    slots: []const SlotState,
     lanes: []const LaneRef,
-    best_toks: *[bp.max_batch * bp.max_beam]u32,
+    best_toks: []u32,
     cand_counts: *[bp.max_batch]usize,
     bytes_read: *u64,
 ) Error!void {
     const w_ref = try view.tensorAt(2);
-    const w_i8 = view.i8Slice(w_ref);
+    const w_i8 = try view.i8Slice(w_ref);
     const b_ref = try view.tensorAt(3);
     const has_bias = b_ref.dtype == .f32;
     const cols = plan.d_model;
@@ -299,8 +303,10 @@ pub fn scoreLmHeadShortlist(
     quantizeLanes(w_ref, mem, count, cols);
 
     var sl_cursors: [bp.max_batch]usize = @splat(0);
-    var best_scores: [bp.max_batch * bp.max_beam]f32 = @splat(-std.math.inf(f32));
-    var has_best: [bp.max_batch * bp.max_beam]bool = @splat(false);
+    const best_scores = mem.best_scores[0..count];
+    const has_best = mem.has_best[0..count];
+    @memset(best_scores, -std.math.inf(f32));
+    @memset(has_best, 0);
     var slot_cand_idx: [bp.max_batch]usize = @splat(0);
 
     while (true) {
@@ -321,19 +327,19 @@ pub fn scoreLmHeadShortlist(
 
         const r: usize = @intCast(min_tok);
         const row_w = w_i8[r * cols .. (r + 1) * cols];
-        const b_val: f32 = if (has_bias) view.f32At(b_ref, r) else 0.0;
+        const b_val: f32 = if (has_bias) try view.f32At(b_ref, r) else 0.0;
         bytes_read.* += @as(u64, cols) + (if (has_bias) @as(u64, @sizeOf(f32)) else 0);
 
         for (lanes, 0..) |lr, m| {
             const sl = slots[lr.slot];
             if (sl_cursors[lr.slot] >= sl.sl_len) continue;
-            if (mem.shortlist_ids[lr.slot * plan.max_sl_cap + sl_cursors[lr.slot]] != min_tok) continue;
+            if (mem.shortlist_ids[@as(usize, lr.slot) * plan.max_sl_cap + sl_cursors[lr.slot]] != min_tok) continue;
             const dot = ops.dotI8(mem.q_tmp_batch[m * cols ..][0..cols], row_w);
-            const score = b_val + mem.bat_scales[m] * @as(f32, @floatFromInt(dot -% mem.bat_zp_corrs[m]));
+            const score = ops.scaledMatmulAcc(b_val, mem.bat_scales[m], w_ref.scale, dot -% mem.bat_zp_corrs[m]);
             if (plan.beam_k > 1) {
                 mem.beam_logits[m * plan.cand_cap + slot_cand_idx[lr.slot]] = score;
-            } else if (!has_best[m] or score > best_scores[m]) {
-                has_best[m] = true;
+            } else if (std.math.isFinite(score) and (has_best[m] == 0 or score > best_scores[m])) {
+                has_best[m] = 1;
                 best_scores[m] = score;
                 best_toks[m] = min_tok;
             }
@@ -398,24 +404,54 @@ pub fn advanceBeamSlot(
         return .{ .done = true, .out_len = len, .stopped_eos = false };
     }
     while (b < slot.alive_beams) : (b += 1) {
+        if (!std.math.isFinite(slot.beam_scores[b])) continue;
         const logits = mem.beam_logits[(lane_base + b) * plan.cand_cap ..][0..cand_count];
-        var mx: f32 = logits[0];
-        for (logits[1..]) |v| {
-            if (v > mx) mx = v;
-        }
-        var sum_e: f64 = 0.0;
+        var pos_inf_count: usize = 0;
+        var has_finite = false;
+        var mx: f32 = 0.0;
         for (logits) |v| {
-            sum_e += @as(f64, ops.expNegF32(v - mx));
+            if (std.math.isNan(v) or std.math.isNegativeInf(v)) continue;
+            if (std.math.isPositiveInf(v)) {
+                pos_inf_count += 1;
+                continue;
+            }
+            if (!has_finite or v > mx) {
+                mx = v;
+                has_finite = true;
+            }
         }
-        const log_norm: f32 = mx + ops.lnF32(@floatCast(sum_e));
+        if (pos_inf_count == 0 and !has_finite) continue;
+
+        var log_norm: f32 = 0.0;
+        var pos_inf_logp: f32 = 0.0;
+        if (pos_inf_count > 0) {
+            pos_inf_logp = -ops.lnF32(@floatFromInt(pos_inf_count));
+        } else {
+            var sum_e: f64 = 0.0;
+            for (logits) |v| {
+                if (!std.math.isFinite(v)) continue;
+                sum_e += @as(f64, ops.expNegF32(v - mx));
+            }
+            if (sum_e <= 0.0 or !std.math.isFinite(sum_e)) continue;
+            log_norm = mx + ops.lnF32(@floatCast(sum_e));
+            if (!std.math.isFinite(log_norm)) continue;
+        }
 
         var ci: usize = 0;
         while (ci < cand_count) : (ci += 1) {
+            const logp: f32 = if (pos_inf_count > 0) blk: {
+                if (!std.math.isPositiveInf(logits[ci])) continue;
+                break :blk pos_inf_logp;
+            } else blk: {
+                if (!std.math.isFinite(logits[ci])) continue;
+                break :blk logits[ci] - log_norm;
+            };
+            const score = slot.beam_scores[b] + logp;
+            if (!std.math.isFinite(score)) continue;
             const tok: u32 = if (plan.use_shortlist)
                 mem.shortlist_ids[slot_idx * plan.max_sl_cap + ci]
             else
                 @intCast(ci);
-            const score = slot.beam_scores[b] + (logits[ci] - log_norm);
             if (tok == hdr.eos_id) {
                 if (!slot.has_finished or score > slot.best_finished_score) {
                     slot.has_finished = true;
@@ -432,7 +468,11 @@ pub fn advanceBeamSlot(
         }
     }
 
-    if (len >= slot.tgt_limit or (slot.has_finished and (alive_n == 0 or best_alive[0].score <= slot.best_finished_score))) {
+    const best_alive_beats_finished = alive_n > 0 and
+        std.math.isFinite(best_alive[0].score) and
+        std.math.isFinite(slot.best_finished_score) and
+        best_alive[0].score > slot.best_finished_score;
+    if (len >= slot.tgt_limit or (slot.has_finished and !best_alive_beats_finished)) {
         if (slot.has_finished) {
             return .{ .done = true, .out_len = slot.finished_len, .stopped_eos = true };
         }
@@ -508,7 +548,7 @@ fn buildSlotShortlist(
         bytes_read.* += @as(u64, range.end - range.start) * @sizeOf(u32);
         var idx = range.start;
         while (idx < range.end) : (idx += 1) {
-            appendShortlistTok(&count, out_ids, sl_view.entryAt(idx));
+            appendShortlistTok(&count, out_ids, try sl_view.entryAt(idx));
         }
     }
     return compactSortedUnique(out_ids, count);
@@ -525,7 +565,7 @@ fn appendShortlistTok(count: *usize, out_ids: []u32, tok: u32) void {
 
 fn compactSortedUnique(buf: []u32, n: usize) usize {
     if (n <= 1) return n;
-    std.sort.pdq(u32, buf[0..n], {}, std.sort.asc(u32));
+    heapsortU32(buf[0..n]);
     var w: usize = 1;
     var r: usize = 1;
     while (r < n) : (r += 1) {
@@ -535,6 +575,42 @@ fn compactSortedUnique(buf: []u32, n: usize) usize {
         }
     }
     return w;
+}
+
+/// Iterative O(1)-stack heapsort avoiding recursive `std.sort.pdq` stack pressure on Cortex-M85.
+fn heapsortU32(items: []u32) void {
+    const n = items.len;
+    if (n <= 1) return;
+    var start: usize = n / 2;
+    while (start > 0) {
+        start -= 1;
+        siftDownU32(items, start, n);
+    }
+    var end: usize = n;
+    while (end > 1) {
+        end -= 1;
+        const tmp = items[0];
+        items[0] = items[end];
+        items[end] = tmp;
+        siftDownU32(items, 0, end);
+    }
+}
+
+fn siftDownU32(items: []u32, root_in: usize, end: usize) void {
+    var root = root_in;
+    while (true) {
+        const left = root * 2 + 1;
+        if (left >= end) break;
+        var swap_idx = root;
+        if (items[swap_idx] < items[left]) swap_idx = left;
+        const right = left + 1;
+        if (right < end and items[swap_idx] < items[right]) swap_idx = right;
+        if (swap_idx == root) break;
+        const tmp = items[root];
+        items[root] = items[swap_idx];
+        items[swap_idx] = tmp;
+        root = swap_idx;
+    }
 }
 
 fn encodeSingleToCross(
@@ -613,12 +689,13 @@ fn quantizeLanes(w_ref: cont.TensorRef, mem: *const BatchMem, count: usize, cols
     var m: usize = 0;
     while (m < count) : (m += 1) {
         const q_info = ops.quantizeActSym(mem.bat_x[m * cols ..][0..cols], mem.q_tmp_batch[m * cols ..][0..cols]);
-        mem.bat_scales[m] = q_info.scale * w_ref.scale;
+        mem.bat_scales[m] = q_info.scale;
         mem.bat_zp_corrs[m] = @as(i32, w_ref.zero_point) *% q_info.sum_q;
     }
 }
 
 fn insertTopCand(top: *[bp.max_beam]TopCand, n: *usize, k: usize, item: TopCand) void {
+    if (!std.math.isFinite(item.score)) return;
     var pos: usize = n.*;
     if (pos == k and item.score <= top[k - 1].score) return;
     if (pos < k) {
@@ -723,12 +800,13 @@ fn embedInto(view: TmntView, tok: u32, pos: usize, out_vec: []f32, tmp: []f32, b
     const emb_ref = try view.tensorAt(0);
     const pos_ref = try view.tensorAt(1);
     const scale_emb = (view.header.model_flags & cont.flag_scale_embed) != 0;
+    const emb_w = try view.i8Slice(emb_ref);
     if (pos_ref.dtype == .f32) {
         var i: usize = 0;
-        while (i < d) : (i += 1) tmp[i] = view.f32At(pos_ref, pos * d + i);
-        ops.embedToken(tok, 0, view.i8Slice(emb_ref), emb_ref.scale, emb_ref.zero_point, tmp[0..d], d, scale_emb, out_vec, bytes_read);
+        while (i < d) : (i += 1) tmp[i] = try view.f32At(pos_ref, pos * d + i);
+        ops.embedToken(tok, 0, emb_w, emb_ref.scale, emb_ref.zero_point, tmp[0..d], d, scale_emb, out_vec, bytes_read);
     } else {
-        ops.embedToken(tok, pos, view.i8Slice(emb_ref), emb_ref.scale, emb_ref.zero_point, null, d, scale_emb, out_vec, bytes_read);
+        ops.embedToken(tok, pos, emb_w, emb_ref.scale, emb_ref.zero_point, null, d, scale_emb, out_vec, bytes_read);
     }
 }
 
@@ -737,7 +815,7 @@ fn embedZeroInto(view: TmntView, pos: usize, out_vec: []f32, tmp: []f32, bytes_r
     const pos_ref = try view.tensorAt(1);
     if (pos_ref.dtype == .f32) {
         var i: usize = 0;
-        while (i < d) : (i += 1) tmp[i] = view.f32At(pos_ref, pos * d + i);
+        while (i < d) : (i += 1) tmp[i] = try view.f32At(pos_ref, pos * d + i);
         ops.embedZeroToken(0, tmp[0..d], d, out_vec, bytes_read);
     } else {
         ops.embedZeroToken(pos, null, d, out_vec, bytes_read);
@@ -779,7 +857,7 @@ fn applyOptLn(view: TmntView, gs: usize, bs: usize, x: []f32, mem: *const BatchM
 fn projSingle(view: TmntView, ws: usize, bs: usize, x: []const f32, out: []f32, mem: *const BatchMem, br: *u64) Error!void {
     const wref = try view.tensorAt(ws);
     const bopt = try readF32Opt(view, bs, mem.f32_tmp_a);
-    ops.matVecI8(x, view.i8Slice(wref), wref.rows, wref.cols, wref.scale, wref.zero_point, bopt, mem.q_tmp_batch, out, br);
+    ops.matVecI8(x, try view.i8Slice(wref), wref.rows, wref.cols, wref.scale, wref.zero_point, bopt, mem.q_tmp_batch, out, br);
 }
 
 fn projBatch(view: TmntView, ws: usize, bs: usize, xs: []const f32, count: usize, rows: usize, cols: usize, out: []f32, mem: *const BatchMem, br: *u64) Error!void {
@@ -789,7 +867,7 @@ fn projBatch(view: TmntView, ws: usize, bs: usize, xs: []const f32, count: usize
 fn projBatchOptBias(view: TmntView, ws: usize, bs_opt: ?usize, xs: []const f32, count: usize, rows: usize, cols: usize, out: []f32, mem: *const BatchMem, br: *u64) Error!void {
     const wref = try view.tensorAt(ws);
     const bopt = if (bs_opt) |bs| try readF32Opt(view, bs, mem.f32_tmp_a) else null;
-    ops.matVecI8Batch(xs, count, view.i8Slice(wref), rows, cols, wref.scale, wref.zero_point, bopt, mem.q_tmp_batch, mem.bat_scales, mem.bat_zp_corrs, out, br);
+    ops.matVecI8Batch(xs, count, try view.i8Slice(wref), rows, cols, wref.scale, wref.zero_point, bopt, mem.q_tmp_batch, mem.bat_scales, mem.bat_zp_corrs, out, br);
 }
 
 fn readF32Opt(view: TmntView, slot: usize, dst: []f32) Error!?[]const f32 {
@@ -798,7 +876,7 @@ fn readF32Opt(view: TmntView, slot: usize, dst: []f32) Error!?[]const f32 {
     if (ref.dtype != .f32) return Error.ValidationFailed;
     const elems = ref.rows * ref.cols;
     var i: usize = 0;
-    while (i < elems) : (i += 1) dst[i] = view.f32At(ref, i);
+    while (i < elems) : (i += 1) dst[i] = try view.f32At(ref, i);
     return dst[0..elems];
 }
 

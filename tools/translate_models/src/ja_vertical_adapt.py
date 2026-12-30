@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brighton Sikarskie
 """Deterministic Japanese vertical-column (ccw_90) and horizontal CTC adaptation."""
 
 from __future__ import annotations
@@ -563,6 +565,48 @@ def render_ja_horiz_rgb(text: str, font: object, *, width: int, bg: int, fg: int
     return (np.asarray(canvas, dtype=np.float32) / 255.0 - 0.5) * 2.0  # type: ignore[attr-defined]
 
 
+# Vertical presentation glyph map so rotated manga punctuation renders authentically
+# in vertical columns rather than sideways (RA8FW-2440).
+VERT_PUNCT_MAP: dict[str, str] = {
+    "\u300c": "\ufe41",  # left corner bracket -> vertical form
+    "\u300d": "\ufe42",  # right corner bracket -> vertical form
+    "\u300e": "\ufe43",  # left white corner bracket -> vertical form
+    "\u300f": "\ufe44",  # right white corner bracket -> vertical form
+    "\uff08": "\ufe35",  # fullwidth left paren -> vertical form
+    "\uff09": "\ufe36",  # fullwidth right paren -> vertical form
+    "\u30fc": "\ufe31",  # choonpu prolonged sound mark -> vertical form
+    "\u2015": "\ufe31",  # horizontal bar -> vertical form
+    "\u2026": "\ufe19",  # horizontal ellipsis -> vertical form
+    "\u301c": "\ufe34",  # wave dash -> vertical wavy line
+}
+
+
+def map_vertical_glyph(ch: str) -> str:
+    """Map horizontal Japanese punctuation to its vertical presentation form (RA8FW-2440)."""
+    return VERT_PUNCT_MAP.get(ch, ch)
+
+
+def augment_manga_crop(arr: object, prng: DeterministicPrng) -> object:
+    """Apply lightweight deterministic screentone/contrast/noise manga augmentation."""
+    import numpy as np  # noqa: PLC0415
+
+    out = np.array(arr, dtype=np.float32, copy=True)
+    # Subtle contrast & brightness jitter
+    gain = 0.85 + 0.30 * prng.randfloat()
+    bias = -0.08 + 0.16 * prng.randfloat()
+    out = np.clip(out * gain + bias, -1.0, 1.0)
+    # Occasional halftone screentone dots on bright background pixels
+    if prng.randfloat() < 0.25:
+        h, w = out.shape[0], out.shape[1]
+        yy = np.arange(h)[:, None]
+        xx = np.arange(w)[None, :]
+        dots = (((yy + xx) % 4) == 0) & ((yy % 2) == 0)
+        bg_mask = out[:, :, 0] > 0.6
+        out[dots & bg_mask] -= 0.18
+        out = np.clip(out, -1.0, 1.0)
+    return out
+
+
 def render_ja_vert_ccw90_rgb(
     text: str,
     font: object,
@@ -580,9 +624,14 @@ def render_ja_vert_ccw90_rgb(
     col_h = max(48, len(text) * step_y + 12)
     col = pil_image.new("RGB", (col_w, col_h), (bg, bg, bg))  # type: ignore[attr-defined]
     draw = pil_draw.Draw(col)  # type: ignore[attr-defined]
-    for idx_c, ch in enumerate(text):
+    for idx_c, raw_ch in enumerate(text):
+        ch = map_vertical_glyph(raw_ch)
         bb = draw.textbbox((0, 0), ch, font=font)
         cw = bb[2] - bb[0]
+        if cw == 0:
+            ch = raw_ch
+            bb = draw.textbbox((0, 0), ch, font=font)
+            cw = bb[2] - bb[0]
         draw.text(
             ((col_w - cw) // 2 - bb[0], 6 + idx_c * step_y - bb[1]),
             ch,
@@ -602,19 +651,27 @@ def render_ja_vert_ccw90_rgb(
 
 
 def build_ja_char_pool(tokens: list[str]) -> list[str]:
-    """Build weighted Kana + JIS Level-1 Kanji synthetic sampling pool (zero eval strings)."""
+    """Build weighted Kana + Kanji + manga punctuation sampling pool (zero eval strings)."""
     hira = [c for c in tokens[1:] if len(c) == 1 and _HIRA_LO <= ord(c) <= _HIRA_HI]
     kata = [
         c
         for c in tokens[1:]
-        if len(c) == 1 and (_KATA_LO <= ord(c) <= _KATA_HI or c in "\u30fc\u30f4")
+        if len(c) == 1 and (_KATA_LO <= ord(c) <= _KATA_HI or c in "\u30fc\u30f4\u30f5\u30f6")
     ]
     kanji = [
         c
         for c in tokens[1:]
         if len(c) == 1 and (_KANJI_LO <= ord(c) <= _KANJI_HI or c == "\u3005")
     ]
-    punct = [c for c in tokens[1:] if c in "\u3002\u3001\uff01\uff1f\u30fb\u300c\u300d0123456789"]
+    punct = [
+        c
+        for c in tokens[1:]
+        if c
+        in (
+            "\u3002\u3001\uff01\uff1f\u30fb\u300c\u300d\u300e\u300f"
+            "\uff08\uff09\u2026\u2015\u301c0123456789"
+        )
+    ]
     return hira * 8 + kata * 3 + kanji + punct * 2
 
 
@@ -625,12 +682,12 @@ def _sample_ja_batch(
     fonts: dict[int, object],
     spec: tuple[int, object],
 ) -> tuple[object, object, object]:
-    """Render one mixed vertical/horizontal Japanese CTC training minibatch."""
+    """Render one mixed vertical/horizontal Japanese CTC training minibatch (1..16 chars)."""
     width, device = spec
     np, _onx, _pil, torch, _nn, _f = _adapt_deps()
     xs, tgts, tlens = [], [], []
     for _ in range(_BATCH_SIZE):
-        length = prng.randint(3, 6)
+        length = prng.randint(1, 16)
         txt = "".join(str(prng.choice(pool)) for _ in range(length))
         fsz = int(prng.choice([22, 26, 30, 32]))
         bg = int(prng.choice([255, 245, 236]))

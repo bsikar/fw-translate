@@ -35,6 +35,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(library);
 
     // Freestanding Cortex-M85 compile check (zero heap / zero OS).
+    // Builds both the library root and `src/freestanding_probe.zig` (which exports
+    // C-ABI entry points calling across all public APIs and Helium MVE SIMD paths)
+    // so Zig's lazy Sema cannot skip unreferenced runtime functions.
     const cm85_target = b.resolveTargetQuery(.{
         .cpu_arch = .thumb,
         .os_tag = .freestanding,
@@ -54,11 +57,30 @@ pub fn build(b: *std.Build) void {
     freestanding_lib.link_function_sections = true;
     freestanding_lib.link_data_sections = true;
     freestanding_lib.bundle_compiler_rt = false;
+
+    const freestanding_probe_mod = b.createModule(.{
+        .root_source_file = b.path("src/freestanding_probe.zig"),
+        .target = cm85_target,
+        .optimize = .ReleaseSmall,
+    });
+    const freestanding_probe_obj = b.addObject(.{
+        .name = "fw_translate_freestanding_probe",
+        .root_module = freestanding_probe_mod,
+    });
+    freestanding_probe_obj.link_function_sections = true;
+    freestanding_probe_obj.link_data_sections = true;
+    freestanding_probe_obj.bundle_compiler_rt = false;
+
     const freestanding_step = b.step(
         "check-freestanding",
-        "Compile fw_translate for thumb-freestanding-eabihf (cortex_m85)",
+        "Compile fw_translate and non-lazy API/MVE probe for thumb-freestanding-eabihf (cortex_m85)",
+    );
+    const install_probe = b.addInstallFile(
+        freestanding_probe_obj.getEmittedBin(),
+        "check-freestanding/fw_translate_freestanding_probe.o",
     );
     freestanding_step.dependOn(&freestanding_lib.step);
+    freestanding_step.dependOn(&install_probe.step);
 
     const test_step = b.step("test", "Run fw_translate unit and integration tests");
     const inline_test_mod = b.createModule(.{

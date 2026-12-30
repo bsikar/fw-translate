@@ -30,26 +30,28 @@ logits + SHA-256 digests, and batched `TSLT` shortlist parity) live in
 
 ## Usage
 
+Install dependencies with `python3 -m pip install -r tools/marian_conv/requirements.txt`.
+
 ```bash
 # List pinned pairs and license metadata
-python tools/marian_conv/src/marian_conv.py pairs
+python3 tools/marian_conv/src/marian_conv.py pairs
 
 # Download & SHA-256 verify raw Bergamot v2.1 assets into a local scratch cache
-python tools/marian_conv/src/marian_conv.py fetch --pair ko-en --cache-dir /tmp/bergamot_cache
+python3 tools/marian_conv/src/marian_conv.py fetch --pair ko-en --cache-dir build/bergamot_cache
 
 # Convert into unified <pair_tag>.tmnt (with embedded TVOC + TSLT) and <pair_tag>.manifest.json
 # (pass --emit-standalone-sidecars only if standalone .tvoc/.tslt debug copies are desired)
-python tools/marian_conv/src/marian_conv.py convert --pair ko-en \
-  --input-dir /tmp/bergamot_cache/koen --out-dir /tmp/bergamot_out
+python3 tools/marian_conv/src/marian_conv.py convert --pair ko-en \
+  --input-dir build/bergamot_cache/koen --out-dir build/bergamot_out
 
 # Inspect converted unified container (reads embedded TVOC by default; optional --tvoc override)
-python tools/marian_conv/src/marian_conv.py inspect \
-  --tmnt /tmp/bergamot_out/koen.tmnt
+python3 tools/marian_conv/src/marian_conv.py inspect \
+  --tmnt build/bergamot_out/koen.tmnt
 
 # Build the Zig parity runner & emit Zig-verified greedy/logit goldens
 zig build --build-file tools/marian_conv/zig_runner/build.zig -Doptimize=ReleaseSafe
-python tools/marian_conv/src/marian_conv.py emit-golden --pair ko-en \
-  --model-dir /tmp/bergamot_out \
+python3 tools/marian_conv/src/marian_conv.py emit-golden --pair ko-en \
+  --model-dir build/bergamot_out \
   --out-json tools/marian_conv/goldens/koen_reference_golden.json \
   --zig-runner tools/marian_conv/zig_runner/zig-out/bin/marian_zig_runner
 ```

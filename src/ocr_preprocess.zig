@@ -1,3 +1,6 @@
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2026 Brighton Sikarskie
+//!
 //! Deterministic OCR image preprocessing for translation detection and recognition.
 //!
 //! Performs bounded crop, orthogonal rotation (including vertical CJK column
@@ -9,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const err_mod = @import("err.zig");
+const sidecar = @import("sidecar.zig");
 const util = @import("util.zig");
 
 /// Stack staging capacity (bytes) for fused crop+resize+quantize streaming.
@@ -145,8 +149,55 @@ pub const AffineQuant = struct {
 pub const hasHeliumMve = util.hasHeliumMve;
 
 /// Suggest 90-degree CCW rotation when a cropped text region is taller than wide.
+/// Prefer `suggestRotationForLine` when line-level orientation is known so narrow
+/// horizontal Korean/English bubbles are never rotated sideways.
 pub fn suggestVerticalRotation(rect: Rect) Rotation {
     return if (rect.height > rect.width) .ccw_90 else .none;
+}
+
+/// Choose OCR crop rotation strictly from detector line orientation (`RA8FW-2439`),
+/// preventing narrow multi-line horizontal Hangul bubbles from being rotated 90 degrees.
+pub fn suggestRotationForLine(orient: sidecar.TextOrientation) Rotation {
+    return switch (orient) {
+        .horizontal => .none,
+        .vertical_rl => .ccw_90,
+        .vertical_lr => .cw_90,
+    };
+}
+
+/// Plan 2D overlapping detector tiles (`tile_w x tile_h`, e.g. 384x384 or 512x512)
+/// across a high-resolution manga page so small kanji are not crushed to 256x256.
+pub fn planDetectorTiles(
+    page_w: u16,
+    page_h: u16,
+    tile_w: u16,
+    tile_h: u16,
+    overlap: u16,
+    out_rects: []Rect,
+) err_mod.TranslateError!usize {
+    if (page_w == 0 or page_h == 0 or tile_w == 0 or tile_h == 0) return error.InvalidArg;
+    if (overlap >= tile_w or overlap >= tile_h) return error.InvalidArg;
+    const step_x: u32 = tile_w - overlap;
+    const step_y: u32 = tile_h - overlap;
+    var count: usize = 0;
+    var y: u32 = 0;
+    while (true) {
+        const h: u16 = @intCast(@min(@as(u32, tile_h), @as(u32, page_h) - y));
+        var x: u32 = 0;
+        while (true) {
+            if (count >= out_rects.len) return error.InvalidSize;
+            const w: u16 = @intCast(@min(@as(u32, tile_w), @as(u32, page_w) - x));
+            out_rects[count] = .{ .x = @intCast(x), .y = @intCast(y), .width = w, .height = h };
+            count += 1;
+            if (x + w >= page_w) break;
+            x += step_x;
+            if (x >= page_w) break;
+        }
+        if (y + h >= page_h) break;
+        y += step_y;
+        if (y >= page_h) break;
+    }
+    return count;
 }
 
 /// Compute exact packed destination buffer size for `width x height x format`.

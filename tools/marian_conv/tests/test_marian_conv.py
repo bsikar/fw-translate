@@ -268,23 +268,35 @@ def test_reference_golden_execution_and_zig_runner_parity(tmp_path: Path) -> Non
     out_dir = tmp_path / "converted"
     convert_pair_from_dir("ko-en", in_dir, out_dir, max_seq=16, allow_unpinned=True)
 
-    zig_exe = RUNNER_DIR / "zig-out" / "bin" / "marian_zig_runner.exe"
-    if not zig_exe.exists():
-        zig_exe = RUNNER_DIR / "zig-out" / "bin" / "marian_zig_runner"
-    zig_bin = shutil.which("zig")
-    if not zig_exe.exists() and zig_bin is not None:
+    def _find_zig_runner() -> Path | None:
+        for name in ("marian_zig_runner.exe", "marian_zig_runner"):
+            cand = RUNNER_DIR / "zig-out" / "bin" / name
+            if cand.is_file():
+                return cand
+        return None
+
+    zig_exe = _find_zig_runner()
+    if zig_exe is None:
+        zig_bin = shutil.which("zig")
+        if zig_bin is None:
+            import pytest  # noqa: PLC0415
+
+            pytest.skip("zig compiler not found on PATH; cannot verify Zig runner parity")
         subprocess.run(  # noqa: S603
             [zig_bin, "build", "--build-file", str(RUNNER_DIR / "build.zig"), "-j2"],
             check=True,
         )
+        zig_exe = _find_zig_runner()
+    _require(zig_exe is not None and zig_exe.is_file(), "marian_zig_runner binary missing after build")
 
     golden = generate_golden(
         "ko-en",
         out_dir,
         ["hi"],
         max_tgt_len=4,
-        zig_runner=zig_exe if zig_exe.exists() else None,
+        zig_runner=zig_exe,
     )
+    _require(golden.get("zig_verified") is True, "expected golden['zig_verified'] is True")
     case = golden["cases"][0]  # type: ignore[index]
     _require(case["src_ids"] == [2, 0], f"unexpected src_ids {case['src_ids']}")
     _require(case["greedy_ids"] == [3, 0], f"unexpected greedy_ids {case['greedy_ids']}")

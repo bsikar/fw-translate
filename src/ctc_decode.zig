@@ -25,7 +25,7 @@ pub const default_low_conf_bps: u16 = 7_500;
 pub const flag_skip_unk: u8 = 0x01;
 pub const flag_valid_mask: u8 = 0x01;
 
-// `NPU1` (`.npub`) wire constants matching `ra8-firmware/libs/core/fw_npu/src/vela.zig`.
+// `NPU1` (`.npub`) wire constants matching `tools/translate_models/src/vela_gen.py`.
 pub const npub_magic: u32 = 0x3155_504E; // Little-endian "NPU1".
 pub const npub_version: u32 = 1;
 pub const npub_header_bytes: usize = 32;

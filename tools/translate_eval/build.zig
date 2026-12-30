@@ -68,4 +68,13 @@ pub fn build(b: *std.Build) void {
     bounds_test_mod.addImport("eval", eval_mod);
     const bounds_tests = b.addTest(.{ .root_module = bounds_test_mod });
     test_step.dependOn(&b.addRunArtifact(bounds_tests).step);
+
+    // Wire inline unit tests in `src/metrics.zig` into `zig build test` (RA8FW-2135).
+    const metrics_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/metrics.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const metrics_tests = b.addTest(.{ .root_module = metrics_test_mod });
+    test_step.dependOn(&b.addRunArtifact(metrics_tests).step);
 }

@@ -69,26 +69,47 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_DOWNLOAD_TIMEOUT_SECS = 60
+_MAX_FLOAT_PARITY_DIFF = 1e-4
+
+
 def _download_asset(asset: RemoteAsset, dst_dir: Path, *, force: bool = False) -> Path:
-    """Download an upstream asset if absent and verify SHA-256 when pinned."""
+    """Download an upstream asset atomically with timeout and verify SHA-256 before promoting."""
     dst = dst_dir / asset.filename
     dst_dir.mkdir(parents=True, exist_ok=True)
     if not dst.is_file() or force:
         if not asset.url.startswith("https://"):
             msg = f"refusing non-HTTPS URL {asset.url!r}"
             raise ValueError(msg)
-        with urllib.request.urlopen(asset.url) as resp:  # noqa: S310 -- validated https URL
-            dst.write_bytes(resp.read())
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        try:
+            with urllib.request.urlopen(  # noqa: S310 -- validated https URL
+                asset.url, timeout=_DOWNLOAD_TIMEOUT_SECS
+            ) as resp:
+                data = resp.read()
+            digest = _sha256_bytes(data)
+            if asset.sha256 and digest != asset.sha256:
+                msg = f"SHA-256 mismatch for {dst}: got {digest}, expected {asset.sha256}"
+                raise ValueError(msg)
+            tmp.write_bytes(data)
+            tmp.replace(dst)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return dst
     digest = _sha256_bytes(dst.read_bytes())
     if asset.sha256 and digest != asset.sha256:
-        msg = f"SHA-256 mismatch for {dst}: got {digest}, expected {asset.sha256}"
+        msg = f"SHA-256 mismatch for cached {dst}: got {digest}, expected {asset.sha256} (rerun with --force)"
         raise ValueError(msg)
     return dst
 
 
-def _load_vela_gen() -> _VelaGenModule:
-    """Load `tools/vela/src/vela_gen.py` without duplicating `.npub` code."""
-    vela_src = REPO_ROOT / "tools" / "vela" / "src" / "vela_gen.py"
+def _load_vela_gen(vela_gen_path: Path | None = None) -> _VelaGenModule:
+    """Load bundled `tools/translate_models/src/vela_gen.py` (or explicit override path)."""
+    vela_src = vela_gen_path if vela_gen_path is not None else (TOOL_ROOT / "src" / "vela_gen.py")
+    if not vela_src.is_file():
+        msg = f"vela_gen.py not found at {vela_src} (pass --vela-gen <path> to override)"
+        raise FileNotFoundError(msg)
     spec = importlib.util.spec_from_file_location("vela_gen", vela_src)
     if spec is None or spec.loader is None:
         msg = f"cannot load vela_gen from {vela_src}"
@@ -124,12 +145,26 @@ def _parse_vela_stdout(stdout_text: str) -> dict[str, float | int]:
     }
 
 
+def _find_vela_bin(py_exe: Path | None = None) -> Path:
+    """Locate `vela` / `vela.exe` on PATH or beside the active Python interpreter."""
+    on_path = shutil.which("vela")
+    if on_path:
+        return Path(on_path)
+    py_dir = (py_exe if py_exe is not None else Path(sys.executable)).parent
+    for name in ("vela.exe", "vela"):
+        candidate = py_dir / name
+        if candidate.is_file():
+            return candidate
+    msg = (
+        "pinned `vela` binary not found on PATH or beside Python interpreter "
+        f"({py_dir}); install ethos-u-vela=={PINNED_VELA_VERSION}"
+    )
+    raise FileNotFoundError(msg)
+
+
 def _run_vela_compile(tflite_path: Path, out_dir: Path) -> tuple[Path, dict[str, float | int]]:
     """Invoke pinned `vela` CLI on an INT8 `.tflite` file and return report."""
-    vela_bin = shutil.which("vela") or str(Path(sys.executable).parent / "vela")
-    if not Path(vela_bin).is_file():
-        msg = "pinned `vela` binary not found in environment"
-        raise FileNotFoundError(msg)
+    vela_bin = str(_find_vela_bin())
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = [vela_bin, str(tflite_path), *PINNED_VELA_ARGS, "--output-dir", str(out_dir)]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
@@ -159,11 +194,12 @@ def _render_det_cal_images(
     f_ja = PilFont.truetype(str(fonts_dir / "NotoSansJP.otf"), 18)
     f_sc = PilFont.truetype(str(fonts_dir / "NotoSansSC.otf"), 18)
     f_ko = PilFont.truetype(str(fonts_dir / "NotoSansKR.otf"), 18)
+    # Calibration samples strictly disjoint from `tools/translate_eval/corpus/eval_corpus.json`.
     samples = [
-        ("\u4eca\u5929\u5f88\u51b7", f_sc),
-        ("\u591c\u306e\u98a8", f_ja),
-        ("\uc870\uc6a9\ud55c \ubc29", f_ko),
-        ("Hello!", f_sc),
+        ("\u660e\u65e5\u6674\u6717", f_sc),
+        ("\u671d\u306e\u5149", f_ja),
+        ("\ub9d1\uc740 \ud558\ub298", f_ko),
+        ("Page 12", f_sc),
     ]
     mean = np.array(spec.preprocess.mean, dtype=np.float32)
     inv_std = np.array(spec.preprocess.inv_std, dtype=np.float32)
@@ -271,40 +307,40 @@ def _eval_cases_for_spec(
     if spec.name == "ko":
         fk = fonts_dir / "NotoSansKR.otf"
         phrases = [
-            "\uc624\ub298 \ube44\uac00 \uc640\uc694",
-            "\ubc84\uc2a4\uac00 \uc654\uc5b4\uc694",
-            "\uc5ec\uae30 \uc549\uc73c\uc138\uc694",
-            "\ub530\ub73b\ud55c \ucc28 \uc8fc\uc138\uc694",
-            "\uc870\uc6a9\ud55c \ubc29",
-            "\ub0b4\uc77c \ub9cc\ub098\uc694",
-            "\uac10\uc0ac\ud569\ub2c8\ub2e4",
-            "\uc9c0\uae08 \uba87 \uc2dc\uc608\uc694?",
+            "\ub9d1\uc740 \ud558\ub298",
+            "\uae30\ucc28\uac00 \ub5a0\ub0ac\uc5b4\uc694",
+            "\ucc3d\ubb38\uc744 \uc5f4\uc5b4\uc694",
+            "\uc2dc\uc6d0\ud55c \ubb3c \ud55c \uc794",
+            "\ub113\uc740 \uacf5\uc6d0",
+            "\uc8fc\ub9d0\uc5d0 \ubd10\uc694",
+            "\uc798 \ubd80\ud0c1\ud574\uc694",
+            "\uc5b4\ub514\ub85c \uac08\uae4c\uc694?",
         ]
         return [(p, fk, 26, False) for p in phrases]
     if spec.name == "zh":
         sc, tc = fonts_dir / "NotoSansSC.otf", fonts_dir / "NotoSansTC.otf"
         return [
-            ("\u4eca\u5929\u5f88\u51b7", sc, 30, False),
-            ("\u8bf7\u559d\u70ed\u8336", sc, 30, False),
-            ("\u6211\u4eec\u51fa\u53d1\u5427", sc, 30, False),
-            ("\u524d\u9762\u6709\u6865", sc, 30, False),
-            ("\u8acb\u559d\u71b1\u8336", tc, 30, False),
-            ("\u6211\u5011\u51fa\u767c\u5427", tc, 30, False),
-            ("\u9019\u672c\u66f8\u5f88\u597d", tc, 30, False),
-            ("\u5b89\u975c\u4e00\u9ede", tc, 30, False),
+            ("\u660e\u65e5\u6674\u6717", sc, 30, False),
+            ("\u8bf7\u8fdb\u5c4b\u5750", sc, 30, False),
+            ("\u5feb\u70b9\u56de\u5bb6", sc, 30, False),
+            ("\u5c71\u4e0a\u6709\u4e91", sc, 30, False),
+            ("\u8acb\u9032\u5c4b\u5750", tc, 30, False),
+            ("\u5feb\u9ede\u56de\u5bb6", tc, 30, False),
+            ("\u9019\u676f\u6c34\u5f88\u751c", tc, 30, False),
+            ("\u6162\u6162\u8d70\u5427", tc, 30, False),
         ]
     fj = fonts_dir / "NotoSansJP.otf"
     vert = [
-        "\u591c\u306e\u98a8",
-        "\u672c\u3092\u8aad\u3080",
-        "\u661f\u304c\u898b\u3048\u308b",
-        "\u99c5\u3067\u5f85\u3064",
+        "\u671d\u306e\u5149",
+        "\u624b\u7d19\u3092\u66f8\u304f",
+        "\u96f2\u304c\u6d41\u308c\u308b",
+        "\u6a4b\u306e\u4e0a",
     ]
     horiz = [
-        "\u9759\u304b\u306a\u90e8\u5c4b",
-        "\u304a\u8336\u3092\u3069\u3046\u305e",
-        "\u5f85\u3063\u3066\u304f\u3060\u3055\u3044",
-        "\u3042\u308a\u304c\u3068\u3046",
+        "\u660e\u308b\u3044\u7a93",
+        "\u6c34\u3092\u304f\u3060\u3055\u3044",
+        "\u307e\u305f\u660e\u65e5",
+        "\u3088\u308d\u3057\u304f",
     ]
     return [(p, fj, 30, True) for p in vert] + [(p, fj, 30, False) for p in horiz]
 
@@ -333,7 +369,7 @@ def _format_golden_zig(manifest: dict[str, object]) -> str:
     )
     lines = [
         banner,
-        "//! SPDX-License-Identifier: MIT",
+        "//! SPDX-License-Identifier: MIT AND Apache-2.0 AND OFL-1.1",
         "//! Copyright (c) 2026 Brighton Sikarskie",
         "",
         "pub const TchrAsset = struct {",
@@ -457,6 +493,8 @@ def _prepare_recognizer_onnx(
     spec: ModelPipelineSpec,
     onnx_src: Path,
     dirs: tuple[Path, Path, Path, Path],
+    *,
+    force: bool = False,
 ) -> tuple[Path, list[str], str, str, dict[str, float] | None]:
     """Prune CTC vocabulary/head, run JA vertical adapt if enabled, and emit `.tchr`."""
     import onnx  # noqa: PLC0415
@@ -467,7 +505,7 @@ def _prepare_recognizer_onnx(
     if spec.dict_asset is None:
         msg = f"recognizer {spec.name} missing dict_asset"
         raise ValueError(msg)
-    dict_path = _download_asset(spec.dict_asset, models_dir)
+    dict_path = _download_asset(spec.dict_asset, models_dir, force=force)
     raw_lines = dict_path.read_text(encoding="utf-8").splitlines()
     model = onnx.load(str(onnx_src))
     out_dim = model.graph.output[0].type.tensor_type.shape.dim[-1].dim_value
@@ -500,6 +538,7 @@ def _build_one_model(
     build_dir: Path,
     gen_dir: Path,
     vela_gen: _VelaGenModule,
+    force: bool = False,
 ) -> dict[str, object]:
     """Execute prune/adapt -> Keras -> INT8 TFLite -> Vela -> .npub -> eval for one model."""
     from onnx_to_tf import (  # noqa: PLC0415
@@ -511,8 +550,8 @@ def _build_one_model(
     models_dir = cache_dir / "models"
     fonts_dir = cache_dir / "fonts"
     for f_asset in FONT_ASSETS.values():
-        _download_asset(f_asset, fonts_dir)
-    onnx_src = _download_asset(spec.onnx_asset, models_dir)
+        _download_asset(f_asset, fonts_dir, force=force)
+    onnx_src = _download_asset(spec.onnx_asset, models_dir, force=force)
     onnx_sha = _sha256_bytes(onnx_src.read_bytes())
 
     work_dir = build_dir / spec.name
@@ -528,6 +567,7 @@ def _build_one_model(
             spec,
             onnx_src,
             (models_dir, fonts_dir, work_dir, gen_dir),
+            force=force,
         )
 
     keras_model = convert_onnx_to_keras(
@@ -537,6 +577,9 @@ def _build_one_model(
         drop_softmax=spec.drop_softmax,
     )
     max_diff = verify_float_parity(work_onnx, keras_model, spec)
+    if max_diff > _MAX_FLOAT_PARITY_DIFF:
+        msg = f"{spec.name} float parity max_diff={max_diff:.3e} exceeds {_MAX_FLOAT_PARITY_DIFF:.1e}"
+        raise RuntimeError(msg)
     cal_imgs = (
         _render_det_cal_images(fonts_dir, spec)
         if spec.kind == "detector"
@@ -546,6 +589,10 @@ def _build_one_model(
     tflite_path = work_dir / f"{spec.name}_int8.tflite"
     tfl_bytes, tfl_meta = export_int8_tflite(keras_model, cal_imgs, tflite_path)
     vela_tflite, vela_report = _run_vela_compile(tflite_path, work_dir / "vela")
+    cpu_ops = int(vela_report["cpu_operators"])
+    if cpu_ops != 0:
+        msg = f"{spec.name} Vela compiled with {cpu_ops} CPU fallback operators (expected 0)"
+        raise RuntimeError(msg)
     sram_used = float(vela_report["total_sram_kib"])
     if sram_used > ETHOS_U55_SRAM_BUDGET_KIB:
         msg = f"{spec.name} SRAM {sram_used} KiB exceeds {ETHOS_U55_SRAM_BUDGET_KIB} KiB"
@@ -664,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
         "--build",
         nargs="*",
         choices=["det", "ko", "zh", "ja"],
-        help="Build named models.",
+        help="Build named models (defaults to all 4 when --build is given with no names).",
     )
     parser.add_argument(
         "--cache-dir",
@@ -676,8 +723,22 @@ def main(argv: list[str] | None = None) -> int:
         default="build/translate_models",
         help="TFLite/.npub build output.",
     )
+    parser.add_argument(
+        "--vela-gen",
+        default=None,
+        help="Optional path override for vela_gen.py (defaults to bundled src/vela_gen.py).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download cached upstream assets even if already present.",
+    )
     parser.add_argument("--check", action="store_true", help="Verify committed artifacts offline.")
     args = parser.parse_args(argv)
+
+    if not args.check and args.build is None:
+        parser.print_help(sys.stderr)
+        return 2
 
     gen_dir = TOOL_ROOT / "generated"
     gen_dir.mkdir(parents=True, exist_ok=True)
@@ -690,12 +751,13 @@ def main(argv: list[str] | None = None) -> int:
         print("translate_models --check: OK")
         return 0
 
-    targets = args.build or ["det", "ko", "zh", "ja"]
+    targets = args.build if len(args.build) > 0 else ["det", "ko", "zh", "ja"]
     cache_arg = Path(args.cache_dir)
     build_arg = Path(args.build_dir)
     cache_dir = cache_arg if cache_arg.is_absolute() else REPO_ROOT / cache_arg
     build_dir = build_arg if build_arg.is_absolute() else REPO_ROOT / build_arg
-    vela_gen = _load_vela_gen()
+    vela_override = Path(args.vela_gen) if args.vela_gen else None
+    vela_gen = _load_vela_gen(vela_override)
 
     manifest_path = gen_dir / "model_manifests.json"
     manifest: dict[str, object] = (
@@ -716,6 +778,7 @@ def main(argv: list[str] | None = None) -> int:
             build_dir=build_dir,
             gen_dir=gen_dir,
             vela_gen=vela_gen,
+            force=args.force,
         )
 
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

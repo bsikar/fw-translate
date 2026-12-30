@@ -206,7 +206,7 @@ pub const VocabContainer = struct {
         };
     }
 
-    pub fn sortedTextAt(self: VocabContainer, sorted_pos: usize) SortedEntry {
+    fn sortedTextAt(self: VocabContainer, sorted_pos: usize) SortedEntry {
         const id = readU32(self.bytes, self.sorted_index_off + sorted_pos * 4);
         const rec_off = self.piece_table_off + @as(usize, id) * piece_record_bytes;
         const text_off = readU32(self.bytes, rec_off);
@@ -219,9 +219,11 @@ pub const VocabContainer = struct {
         };
     }
 
-    pub fn skipExactLength(self: VocabContainer, lo_in: usize, hi: usize, target_len: usize) usize {
-        var lo = lo_in;
-        var r = hi;
+    pub fn skipExactLength(self: VocabContainer, lo_in: usize, hi_in: usize, target_len: usize) usize {
+        const cap: usize = self.header.vocab_size;
+        var lo = @min(lo_in, cap);
+        var r = @min(hi_in, cap);
+        if (lo >= r) return lo;
         while (lo < r) {
             const mid = lo + (r - lo) / 2;
             if (self.sortedTextAt(mid).text.len <= target_len) {
@@ -234,25 +236,31 @@ pub const VocabContainer = struct {
     }
 
     pub fn narrowPrefixByte(self: VocabContainer, lo_in: usize, hi_in: usize, depth: usize, ch: u8) ByteRange {
-        var l = lo_in;
-        var r = hi_in;
+        const cap: usize = self.header.vocab_size;
+        const hi_clamped = @min(hi_in, cap);
+        var l = @min(lo_in, hi_clamped);
+        var r = hi_clamped;
         while (l < r) {
             const mid = l + (r - l) / 2;
-            if (self.sortedTextAt(mid).text[depth] < ch) l = mid + 1 else r = mid;
+            const txt = self.sortedTextAt(mid).text;
+            if (depth >= txt.len or txt[depth] < ch) l = mid + 1 else r = mid;
         }
         const new_lo = l;
-        r = hi_in;
+        r = hi_clamped;
         while (l < r) {
             const mid = l + (r - l) / 2;
-            if (self.sortedTextAt(mid).text[depth] <= ch) l = mid + 1 else r = mid;
+            const txt = self.sortedTextAt(mid).text;
+            if (depth >= txt.len or txt[depth] <= ch) l = mid + 1 else r = mid;
         }
         return .{ .lo = new_lo, .hi = l };
     }
 
-    pub fn pickKindScore(self: VocabContainer, lo: usize, hi: usize, want: PieceKind) ?PieceHit {
+    pub fn pickKindScore(self: VocabContainer, lo_in: usize, hi_in: usize, want: PieceKind) ?PieceHit {
+        const cap: usize = self.header.vocab_size;
+        const hi = @min(hi_in, cap);
+        var k = @min(lo_in, hi);
         var best_id: ?u32 = null;
         var best_score: f32 = 0.0;
-        var k = lo;
         while (k < hi) : (k += 1) {
             const entry = self.sortedTextAt(k);
             if (entry.kind == want and (best_id == null or entry.score > best_score)) {
@@ -276,11 +284,17 @@ pub const VocabContainer = struct {
             }
         }
         var k = l;
+        var best_id: ?u32 = null;
+        var best_score: f32 = 0.0;
         while (k < self.header.vocab_size) : (k += 1) {
             const entry = self.sortedTextAt(k);
             if (!std.mem.eql(u8, entry.text, target)) break;
-            if (entry.kind == want) return .{ .id = entry.id, .score = entry.score };
+            if (entry.kind == want and (best_id == null or entry.score > best_score)) {
+                best_id = entry.id;
+                best_score = entry.score;
+            }
         }
+        if (best_id) |id| return .{ .id = id, .score = best_score };
         return null;
     }
 

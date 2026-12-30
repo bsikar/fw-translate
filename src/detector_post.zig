@@ -66,6 +66,7 @@ pub const DetBubble = struct {
     line_count: u16 = 0,
     shape: sidecar.Shape = .rect,
     text_orientation: sidecar.TextOrientation = .horizontal,
+    region_kind: sidecar.RegionKind = .dialogue,
     flags: u8 = 0,
 };
 
@@ -85,6 +86,7 @@ pub const DetCfg = struct {
     furigana_max_ratio_pct: u16 = def_furi_pct,
     furigana_max_gap_pct: u16 = def_fgap_pct,
     reading_order: ReadingOrder = .manga_rtl,
+    source_lang: sidecar.Language = .unknown,
     flags: u8 = flag_drop_furigana,
     max_components: u16 = 0,
 };
@@ -104,7 +106,7 @@ const CompAccum = struct {
     x1: u16,
     y1: u16,
     area: u32,
-    score_sum: u32,
+    score_sum: u64,
 };
 
 const CompBox = grp.CompBox;
@@ -146,15 +148,15 @@ fn planScratch(map_width: u16, max_components: u16) Error!ScratchSizes {
     const pool_cap: usize = 2 * w + 8;
 
     const row_bytes = alignUp4(w * @sizeOf(u16));
-    const pool_bytes = alignUp4(pool_cap * @sizeOf(CompAccum));
+    const pool_bytes = (pool_cap * @sizeOf(CompAccum) + 7) & ~@as(usize, 7);
     const remap_bytes = alignUp4(pool_cap * @sizeOf(u16));
     const alive_bytes = alignUp4(pool_cap);
     const boxes_bytes = alignUp4(raw_cap * @sizeOf(CompBox));
     const bubbles_bytes = alignUp4(raw_cap * @sizeOf(BubbleAccum));
     const idx_bytes = alignUp4(raw_cap * @sizeOf(u16));
 
-    // Align base buffer by up to 4 bytes in case caller pointer is unaligned.
-    var total: usize = 4;
+    // Align base buffer by up to 8 bytes so `CompAccum` (`u64 score_sum`) is always 8-byte aligned.
+    var total: usize = 8;
     total = try checkedAdd(total, row_bytes * 2);
     total = try checkedAdd(total, pool_bytes);
     total = try checkedAdd(total, remap_bytes);
@@ -180,15 +182,15 @@ fn planScratch(map_width: u16, max_components: u16) Error!ScratchSizes {
 fn sliceScratch(work_buf: []u8, sizes: ScratchSizes) Error!ScratchView {
     if (work_buf.len < sizes.total_bytes) return Error.InvalidSize;
     const base_addr = @intFromPtr(work_buf.ptr);
-    const misalign = base_addr & 3;
-    var cursor: usize = if (misalign == 0) 0 else 4 - misalign;
+    const misalign = base_addr & 7;
+    var cursor: usize = if (misalign == 0) 0 else 8 - misalign;
 
+    const pool = sliceTyped(CompAccum, work_buf, cursor, sizes.pool_bytes, sizes.pool_cap);
+    cursor += sizes.pool_bytes;
     const row_prev = sliceTyped(u16, work_buf, cursor, sizes.row_bytes, sizes.row_bytes / 2);
     cursor += sizes.row_bytes;
     const row_curr = sliceTyped(u16, work_buf, cursor, sizes.row_bytes, sizes.row_bytes / 2);
     cursor += sizes.row_bytes;
-    const pool = sliceTyped(CompAccum, work_buf, cursor, sizes.pool_bytes, sizes.pool_cap);
-    cursor += sizes.pool_bytes;
     const remap = sliceTyped(u16, work_buf, cursor, sizes.remap_bytes, sizes.pool_cap);
     cursor += sizes.remap_bytes;
     const alive = work_buf[cursor .. cursor + sizes.pool_cap];
@@ -389,7 +391,7 @@ fn extractComponents(
                     .x1 = xu16,
                     .y1 = yu16,
                     .area = 1,
-                    .score_sum = p_bps,
+                    .score_sum = @as(u64, p_bps),
                 };
                 scratch.row_curr[x] = id;
             } else {
@@ -399,7 +401,7 @@ fn extractComponents(
                 if (yu16 < acc.y0) acc.y0 = yu16;
                 if (yu16 > acc.y1) acc.y1 = yu16;
                 acc.area +|= 1;
-                acc.score_sum +|= p_bps;
+                acc.score_sum +|= @as(u64, p_bps);
                 scratch.row_curr[x] = merged_root;
             }
         }
@@ -477,11 +479,11 @@ fn finalizePipeline(
 
     const boxes = scratch.text_boxes[0..text_count];
     for (boxes) |*b| {
-        b.orient = inferBoxOrient(b.*, valid.order);
+        b.orient = inferBoxOrient(b.*, valid.order, cfg.source_lang);
     }
 
     var dropped_furi: u32 = 0;
-    if (valid.drop_furigana) {
+    if (valid.drop_furigana and (cfg.source_lang == .japanese or (cfg.source_lang == .unknown and valid.order == .manga_rtl))) {
         dropped_furi = grp.markFuriganaBoxes(boxes, cfg.furigana_max_ratio_pct, cfg.furigana_max_gap_pct);
     }
 
@@ -524,6 +526,11 @@ fn finalizePipeline(
         out_lines,
         out_bubbles,
     );
+    const has_contours = contour_count > 0;
+    for (out_bubbles[0..bubble_count]) |*ob| {
+        const from_bmap = (ob.shape == .ellipse);
+        ob.region_kind = classifyRegionKind(ob.w, ob.h, ob.line_count, from_bmap, has_contours);
+    }
     return .{
         .raw_components = raw_count,
         .dropped_furigana = dropped_furi,
@@ -617,7 +624,7 @@ fn scaleComponentBox(acc: CompAccum, cfg: DetCfg) CompBox {
     const h_px: u16 = @intCast(@max(y1 -| y0, 1));
     const x_px: u16 = @intCast(@min(x0, pw - 1));
     const y_px: u16 = @intCast(@min(y0, ph - 1));
-    const conf: u16 = @intCast(@min(acc.score_sum / @max(acc.area, 1), @as(u32, max_bps)));
+    const conf: u16 = @intCast(@min(acc.score_sum / @max(@as(u64, acc.area), 1), @as(u64, max_bps)));
 
     return .{
         .x = x_px,
@@ -632,9 +639,154 @@ fn scaleComponentBox(acc: CompAccum, cfg: DetCfg) CompBox {
     };
 }
 
-fn inferBoxOrient(b: CompBox, order: ReadingOrder) sidecar.TextOrientation {
-    if (order == .manga_rtl and @as(u32, b.h) * 5 > @as(u32, b.w) * 6) return .vertical_rl;
+fn inferBoxOrient(b: CompBox, order: ReadingOrder, source_lang: sidecar.Language) sidecar.TextOrientation {
+    if (order == .webtoon_ttb) {
+        // Support explicit tall vertical narration columns in webtoons (h >= 2 * w),
+        // while keeping narrow multi-line horizontal Hangul speech bubbles horizontal.
+        if (@as(u32, b.h) >= @as(u32, b.w) * 2 and source_lang != .korean) return .vertical_rl;
+        return .horizontal;
+    }
+    if (source_lang == .japanese and @as(u32, b.h) * 5 >= @as(u32, b.w) * 4) return .vertical_rl;
+    if (@as(u32, b.h) * 5 > @as(u32, b.w) * 6) return .vertical_rl;
     return .horizontal;
+}
+
+/// Heuristic 2-bit region classifier (`dialogue` / `narration` / `sfx` / `sign`) from
+/// bubble backing, aspect ratio, and line count (RA8FW-2439).
+pub fn classifyRegionKind(
+    w: u32,
+    h: u32,
+    line_count: u16,
+    from_bubble_map: bool,
+    has_bubble_map: bool,
+) sidecar.RegionKind {
+    const major = @max(w, h);
+    const minor = @max(@min(w, h), 1);
+    if (has_bubble_map and !from_bubble_map) {
+        if (line_count <= 1 and major >= minor * 2) return .sfx;
+        return .sign;
+    }
+    if (!from_bubble_map and line_count == 1 and major >= minor * 4) {
+        return .sfx;
+    }
+    return .dialogue;
+}
+
+/// Vertical sliding-window tile coordinates in 32-bit page pixel space (`> 65,535 px` webtoons, RA8FW-2438).
+pub const TileRect = struct {
+    x: u32 = 0,
+    y: u32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+};
+
+/// 32-bit vertical-coordinate bubble emitted by tiled long-strip detection & cross-seam NMS (RA8FW-2438).
+pub const TiledDetBubble = struct {
+    x: u32 = 0,
+    y: u32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+    reading_order: u16 = 0,
+    confidence_bps: u16 = 0,
+    shape: sidecar.Shape = .rect,
+    text_orientation: sidecar.TextOrientation = .horizontal,
+    region_kind: sidecar.RegionKind = .dialogue,
+    flags: u8 = 0,
+};
+
+/// Plan overlapping vertical sliding-window tiles across an arbitrarily tall webtoon strip (`u32` height).
+pub fn planVerticalTiles(
+    page_w: u32,
+    page_h: u32,
+    tile_h: u32,
+    overlap: u32,
+    out_tiles: []TileRect,
+) Error!usize {
+    if (page_w == 0 or page_h == 0 or tile_h == 0 or overlap >= tile_h) return Error.InvalidArg;
+    const stride = tile_h - overlap;
+    var count: usize = 0;
+    var y: u32 = 0;
+    while (true) {
+        if (count >= out_tiles.len) return Error.InvalidSize;
+        const rem = page_h - y;
+        const h = @min(tile_h, rem);
+        out_tiles[count] = .{ .x = 0, .y = y, .w = page_w, .h = h };
+        count += 1;
+        if (y + h >= page_h) break;
+        const next_y = std.math.add(u32, y, stride) catch break;
+        if (next_y >= page_h) break;
+        y = next_y;
+    }
+    return count;
+}
+
+/// Deduplicate cross-seam detections from overlapping tiles using greedy confidence-ordered IoU NMS.
+pub fn mergeTiledBubblesNms(
+    in_bubbles: []const TiledDetBubble,
+    iou_thresh_bps: u16,
+    out_bubbles: []TiledDetBubble,
+) Error!usize {
+    if (iou_thresh_bps == 0 or iou_thresh_bps > max_bps) return Error.InvalidArg;
+    var out_n: usize = 0;
+    for (in_bubbles) |cand| {
+        if (cand.w == 0 or cand.h == 0) continue;
+        var suppressed = false;
+        var replace_idx: ?usize = null;
+        var i: usize = 0;
+        while (i < out_n) : (i += 1) {
+            const kept = out_bubbles[i];
+            if (tiledIouBps(cand, kept) >= iou_thresh_bps) {
+                if (cand.confidence_bps > kept.confidence_bps) {
+                    replace_idx = i;
+                } else {
+                    suppressed = true;
+                }
+                break;
+            }
+        }
+        if (suppressed) continue;
+        if (replace_idx) |ri| {
+            out_bubbles[ri] = cand;
+        } else {
+            if (out_n >= out_bubbles.len) return Error.InvalidSize;
+            out_bubbles[out_n] = cand;
+            out_n += 1;
+        }
+    }
+    // Sort top-to-bottom, left-to-right and assign reading_order.
+    var i: usize = 1;
+    while (i < out_n) : (i += 1) {
+        const key = out_bubbles[i];
+        var j: usize = i;
+        while (j > 0 and (out_bubbles[j - 1].y > key.y or
+            (out_bubbles[j - 1].y == key.y and out_bubbles[j - 1].x > key.x))) : (j -= 1)
+        {
+            out_bubbles[j] = out_bubbles[j - 1];
+        }
+        out_bubbles[j] = key;
+    }
+    for (out_bubbles[0..out_n], 0..) |*b, idx| {
+        b.reading_order = @intCast(@min(idx, std.math.maxInt(u16)));
+    }
+    return out_n;
+}
+
+fn tiledIouBps(a: TiledDetBubble, b: TiledDetBubble) u16 {
+    const ax1: u64 = @as(u64, a.x) + a.w;
+    const ay1: u64 = @as(u64, a.y) + a.h;
+    const bx1: u64 = @as(u64, b.x) + b.w;
+    const by1: u64 = @as(u64, b.y) + b.h;
+    const ix0 = @max(@as(u64, a.x), @as(u64, b.x));
+    const iy0 = @max(@as(u64, a.y), @as(u64, b.y));
+    const ix1 = @min(ax1, bx1);
+    const iy1 = @min(ay1, by1);
+    if (ix1 <= ix0 or iy1 <= iy0) return 0;
+    const inter: u128 = @as(u128, ix1 - ix0) * @as(u128, iy1 - iy0);
+    const area_a: u128 = @as(u128, a.w) * @as(u128, a.h);
+    const area_b: u128 = @as(u128, b.w) * @as(u128, b.h);
+    const uni = area_a + area_b - inter;
+    if (uni == 0) return 0;
+    return @intCast(@min((inter * max_bps) / uni, max_bps));
 }
 
 fn findRoot(pool: []CompAccum, start: u16) u16 {
