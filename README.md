@@ -18,7 +18,7 @@ Standalone, freestanding, zero-heap Zig `0.17.0` offline manga/comic translation
 ## Usage
 
 ```bash
-zig fetch --save https://github.com/bsikar/fw-translate/archive/refs/tags/v0.2.0.tar.gz
+zig fetch --save https://github.com/bsikar/fw-translate/archive/refs/tags/v0.2.1.tar.gz
 ```
 
 ```zig
